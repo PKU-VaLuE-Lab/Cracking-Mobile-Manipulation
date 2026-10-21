@@ -129,5 +129,9 @@ If you find this project useful, please cite:
 
 ## 🙏 Acknowledgements
 
-Our experiments build on open research infrastructure including **RoboCasa365**, **BEHAVIOR-1K**, **Harness VLA** and **StarVLA**. We thank the authors and maintainers of the tools and benchmarks that support mobile manipulation research. 
+Our experiments build on open research infrastructure including **[RoboCasa365](https://robocasa.ai/)**, **[BEHAVIOR-1K](https://behavior.stanford.edu/)**, **[Harness VLA](https://arxiv.org/abs/2607.08448)**, and **[StarVLA](https://github.com/starVLA/starVLA)**. We thank the authors and maintainers of the tools and benchmarks that support mobile manipulation research.
+
+## 📬 Contact
+
+If you have any questions, feedback, or suggestions about this work, please feel free to reach out to **Zixuan Wang** at [wangzixuan2024@ia.ac.cn](mailto:wangzixuan2024@ia.ac.cn).
 
