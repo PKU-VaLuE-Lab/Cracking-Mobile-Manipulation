@@ -1,0 +1,177 @@
+# Fine-tune the atomic action expert on RoboCasa ONLINE composite subtask data ONLY.
+#
+# Relationship to the neighbouring configs:
+#   starvla_train_pi_qwen3vl_robocasa_subtask_composite.yaml
+#       same data, but FROM SCRATCH -- that is the run that collapsed on 2026-08-17
+#       (loss pinned at 1.2229 == the "predict zero velocity" fixed point).
+#   starvla_train_pi_qwen3vl_robocasa_atomic_subtask.yaml
+#       warm start + 70/30 subtask/atomic mixture (atomic as rehearsal buffer).
+#   THIS FILE
+#       warm start + subtask ONLY. No atomic data, so nothing protects the atomic
+#       skills from being forgotten -- that is the deliberate trade-off here, and
+#       it is why the learning rates below are the lower fine-tune values rather
+#       than the from-scratch ones. See "learning rate" note further down.
+#
+# Needs NO new mixture and NO code change: `robocasa_subtask_composite` is already
+# in the core registry (starVLA/dataloader/gr00t_lerobot/mixtures.py, 32 entries,
+# all robot_type `robocasa_panda_subtask`) and every dataset in it carries the
+# `subtask_idx` column, so the single-segment fallback in datasets.py is never
+# exercised by this run.
+#
+# Usage: scripts/train_multi_mechine_robocasa_subtask_only.sh
+# Docs:  docs/robocasa_atomic_subtask_mix.md  (verification gates apply verbatim)
+
+# Fresh run_id on purpose. Re-using `pi_qwen3vl_robocasa_subtask_composite` would
+# put checkpoints next to the collapsed 2026-08-17 run, and a later
+# `--trainer.is_resume true` would silently resume THAT dead model.
+run_id: pi_qwen3vl_robocasa_subtask_only_ft
+run_root_dir: results/Checkpoints_robocasa_subtask_only_ft
+seed: 42
+wandb_entity: your_wandb_entity
+wandb_project: starvla_pi_robocasa_subtask
+is_debug: false
+
+# Byte-identical to starvla_train_pi_qwen3vl_robocasa_subtask_composite.yaml.
+# Must stay that way: the checkpoint loaded below has exactly these shapes.
+# QwenPI overwrites vl_hidden_dim / cross_attention_dim / num_layers at runtime
+# from the loaded VLM (-> 2560 / 2560 / 36), so the values here are only defaults.
+framework:
+  name: QwenPI
+  qwenvl:
+    base_vlm: Qwen/Qwen3-VL-4B-Instruct
+    attn_implementation: flash_attention_2
+    vl_hidden_dim: 2048
+  dino:
+    dino_backbone: dinov2_vits14
+  action_model:
+    action_model_type: DiT-B
+    hidden_size: 1024
+    add_pos_embed: true
+    max_seq_len: 1024
+    action_dim: 12
+    state_dim: 16
+    future_action_window_size: 49
+    action_horizon: 50
+    past_action_window_size: 0
+    repeated_diffusion_steps: 2
+    noise_beta_alpha: 1.5
+    noise_beta_beta: 1.0
+    noise_s: 0.999
+    num_timestep_buckets: 1000
+    num_inference_timesteps: 10
+    num_target_vision_tokens: 32
+    diffusion_model_cfg:
+      cross_attention_dim: 2048
+      dropout: 0.2
+      final_dropout: true
+      interleave_self_attention: true
+      norm_type: ada_norm
+      num_layers: 16
+      output_dim: 2560
+      positional_embeddings: null
+
+datasets:
+  vla_data:
+    dataset_py: lerobot_datasets
+    include_state: true
+    # All 32 entries of `robocasa_subtask_composite` are relative to this root.
+    data_root_dir: ./playground/Datasets/robocasa_datasets_with_subtask/v1.0
+    data_mix: robocasa_subtask_composite
+    action_type: delta_ee
+    per_device_batch_size: 8
+    load_all_data_for_training: true
+    obs_image_size: [224, 224]
+    # Per-frame subtask segment id: confines each sample's action chunk and its
+    # instruction to one subtask instead of bleeding into the next.
+    subtask_segment_column: subtask_idx
+    # Trailing "task complete" segment holds no useful actions. Keeping this value
+    # identical to the subtask_composite config matters: it feeds the steps-cache
+    # filename hash, so the existing steps_data_index_1d5344971e9e.pkl caches for
+    # all 32 datasets are reused instead of rebuilt (12.27M frames of scanning).
+    subtask_drop_stages: ["done"]
+    # 32 per-task datasets of very different size (139k..702k frames). Weighting by
+    # frame count keeps sampling uniform per frame. dataset_weight_power defaults to
+    # 1.0, which is what we want here (frame-proportional).
+    balance_dataset_weights: true
+    no_replacement: true
+    num_workers: 2
+    persistent_workers: false
+    prefetch_factor: 2
+
+trainer:
+  # Warm start from the healthy 2026-07-17 atomic-only run, step 150000
+  # (140k-160k window: action loss 0.0177, mse_score 0.00129).
+  #
+  # DO NOT substitute either of these same-named checkpoints:
+  #   results/Checkpoints_robocasa_atomic_and_subtask/pi_qwen3vl_robocasa_atomic_and_subtask/
+  #     checkpoints/steps_150000_pytorch_model.pt          <- COLLAPSED (loss ~1.14)
+  #   results/Checkpoints_slow_fast/slow_fast_qwenpi_robocasa_stage_C/
+  #     checkpoints/steps_150000_pytorch_model.pt          <- different architecture
+  # See docs/robocasa_atomic_subtask_mix.md section 2.5.
+  # Supply a verified checkpoint with --trainer.pretrained_checkpoint <path>.
+  pretrained_checkpoint: null
+  # true, and deliberately so: this makes restart-after-crash the DEFAULT and is
+  # idempotent, because _init_checkpointing degrades gracefully:
+  #   1. newest steps_*_state carrying a _SUCCESS marker  -> full-state resume
+  #      (model + optimizer + scheduler + RNG + per-rank sampling state), returns
+  #      immediately and never looks at pretrained_checkpoint;
+  #   2. else newest steps_*_pytorch_model.pt             -> weights-only resume;
+  #   3. else                                             -> falls through to
+  #      pretrained_checkpoint above, i.e. exactly the first-launch behaviour.
+  #
+  # Why NOT false: keeping is_resume enabled here ensures restarts after
+  # transient communication stalls resume from the latest committed checkpoint
+  # instead of restarting from step 0.
+  #
+  # To force a genuine from-scratch rerun, either move the run directory aside or
+  # pass --trainer.is_resume false explicitly.
+  is_resume: true
+
+  # Real global optimizer steps: setup_optimizer_and_scheduler scales the scheduler
+  # horizon by accelerator.num_processes internally, so no world_size hand-math here.
+  # 150000 steps x 256 global batch / 12.27M frames ~= 3.1 epochs over the subtask data.
+  max_train_steps: 150000
+  num_warmup_steps: 500
+
+  save_interval: 5000
+  eval_interval: 100
+
+  # ---- learning rate: the FINE-TUNE values, not the from-scratch ones ----
+  # Copied from starvla_finetune_pi_qwen3vl_robocasa_composite.yaml, which is the
+  # validated precedent for this exact shape (warm start off an atomic checkpoint,
+  # then narrow to one task family) and trained cleanly to 150k steps
+  # (tail loss 0.0163, mse_score 0.00143).
+  #
+  # 4x lower on the action expert than the from-scratch configs (1.0e-04) because
+  # (a) the head already predicts a good velocity field -- a large LR mostly
+  # destroys that, and (b) with no atomic data in the mixture there is no rehearsal
+  # signal, so a high LR forgets the atomic skills much faster.
+  #
+  # If you want faster adaptation to the subtask instruction granularity and accept
+  # more forgetting, override on the command line rather than editing this file:
+  #   --trainer.learning_rate.action_model 1.0e-04 --trainer.learning_rate.base 2.5e-05 \
+  #   --trainer.learning_rate.qwen_vl_interface 2.5e-05 \
+  #   --trainer.scheduler_specific_kwargs.min_lr 2.5e-06
+  learning_rate:
+    base: 1.0e-05
+    qwen_vl_interface: 1.0e-05
+    action_model: 2.5e-05
+  lr_scheduler_type: cosine_with_min_lr
+  scheduler_specific_kwargs:
+    min_lr: 1.0e-06
+
+  freeze_modules: ''
+  loss_scale:
+    vla: 1.0
+    vlm: 0.0
+  max_grad_norm: 1.0
+  weight_decay: 0.0
+  logging_frequency: 10
+  gradient_clipping: 1.0
+  gradient_accumulation_steps: 1
+  optimizer:
+    name: AdamW
+    betas: [0.9, 0.95]
+    eps: 1.0e-08
+    weight_decay: 1.0e-08
+  save_format: pt

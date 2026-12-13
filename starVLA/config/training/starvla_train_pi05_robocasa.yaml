@@ -1,0 +1,101 @@
+# starVLA Pi05 training: openpi's pi0.5 backbone (PaliGemma-2B + Gemma-300M
+# action-expert, flow-matching), fine-tuned on the RoboCasa atomic soup via
+# starVLA's DeepSpeed/accelerate trainer.
+#
+# Uses verified lerobot/pi05_base PyTorch weights on shared; the backbone is
+# openpi's PI0Pytorch.
+#
+# Requires a separate Python environment (transformers==4.53.2) —
+# NOT the main starVLA env (transformers==4.57.0), which is incompatible with
+# the vendored gemma/paligemma AdaRMS patch. See requirements-pi05.txt and
+# scripts/train_multi_mechine_pi05_robocasa.sh.
+
+run_id: pi05_robocasa_atomic
+run_root_dir: results/Checkpoints_pi05_robocasa
+seed: 42
+wandb_entity: your_wandb_entity
+wandb_project: starvla_pi05_robocasa
+is_debug: false
+
+framework:
+  name: Pi05
+  pi05:
+    paligemma_variant: gemma_2b
+    action_expert_variant: gemma_300m
+    dtype: bfloat16
+    action_dim: 32          # model's padded action dim (checkpoint's max_action_dim)
+    action_horizon: 50      # matches openpi pi0.5 chunk_size / RoboCasa action chunk
+    max_token_len: 200
+    pi05: true
+    dataset_action_dim: 12  # RoboCasa's real action dim; predict_action slices [..., :12]
+    # Override with --framework.pi05.pretrained_checkpoint <verified-path>.
+    pretrained_checkpoint: ./playground/Pretrained_models/pi05_base_pytorch/model.safetensors
+
+datasets:
+  vla_data:
+    dataset_py: lerobot_datasets
+    include_state: true
+    data_root_dir: ./playground/Datasets/robocasa_datasets_with_subtask/v1.0
+    data_mix: robocasa_atomic_cotrain
+    action_type: delta_ee
+    per_device_batch_size: 8   # openpi's global batch was 64; tune to fit memory
+    load_all_data_for_training: true
+    obs_image_size: [224, 224]
+    # --- Sampling: human vs motion-generated (mg) data balance + no-replacement pools ---
+    # balance_dataset_weights + dataset_weight_power=0.4 sets the *within-group* relative
+    # weight of each of the 53 mixture sources (openpi-style length**0.4 allocation).
+    # group_weight_targets then pins the *between-group* human:mg ratio to exactly 34.2:65.8
+    # (sources are auto-grouped by "/mg/" in their path — no mixtures.py edits needed).
+    balance_dataset_weights: true
+    dataset_weight_power: 0.4
+    group_weight_targets:
+      human: 0.342
+      mg: 0.658
+    # Frame-level, per-(rank,worker) no-replacement sampling: each of the 53 sources cycles
+    # through all its frames exactly once (per shard) before reshuffling, instead of
+    # independent random draws with replacement. Also fixes all ranks previously drawing
+    # identical data on the same step (no rank-aware sharding existed before).
+    # NOTE: intentionally not setting balance_trajectory_weights here — it has no effect
+    # when no_replacement=true (frame pools are exact-uniform regardless of that flag).
+    no_replacement: true
+    # persistent_workers must be false for no_replacement's epoch-driven reshuffling to
+    # reach worker subprocesses: with persistent_workers=true, workers never restart, so a
+    # main-process dataset.set_epoch() call never propagates to already-running workers.
+    persistent_workers: false
+
+trainer:
+  # No generic pretrained_checkpoint here on purpose — see framework.pi05.pretrained_checkpoint
+  # above and the Pi05 framework docstring for why.
+  pretrained_checkpoint: null
+  # Schedule mirrors openpi's pi05_robocasa_cotrain_atomic recipe.
+  max_train_steps: 100000
+  num_warmup_steps: 1000
+  save_interval: 5000
+  eval_interval: 100
+  learning_rate:
+    base: 2.5e-05
+  lr_scheduler_type: cosine_with_min_lr
+  scheduler_specific_kwargs:
+    min_lr: 2.5e-06
+  freeze_modules: ''
+  loss_scale:
+    vla: 1.0
+    vlm: 0.0
+  max_grad_norm: 1.0
+  weight_decay: 1.0e-10
+  logging_frequency: 10
+  gradient_clipping: 1.0
+  gradient_accumulation_steps: 1
+
+  optimizer:
+    name: AdamW
+    betas: [0.9, 0.95]
+    eps: 1.0e-08
+    weight_decay: 1.0e-10
+
+  # safetensors' Rust serializer uses mmap-based file writes, which the OSS
+  # FUSE mount under run_root_dir doesn't support ("Error while serializing:
+  # I/O error: Operation not supported (os error 95)" — confirmed 2026-07-14,
+  # crashed a run at its very first save_interval checkpoint after 5000 good
+  # training steps). torch.save is a plain stream write and works fine there.
+  save_format: pt

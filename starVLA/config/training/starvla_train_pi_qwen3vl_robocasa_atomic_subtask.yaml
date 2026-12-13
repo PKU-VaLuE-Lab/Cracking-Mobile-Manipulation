@@ -1,0 +1,131 @@
+# Joint QwenPI training: RoboCasa atomic skills + ONLINE composite subtask.
+#
+# The subtask half is read straight off the composite episodes exactly like
+# starvla_train_pi_qwen3vl_robocasa_subtask_composite.yaml does -- per-frame
+# `annotation.human.subtask` for the instruction, `subtask_idx` for the segment
+# boundaries. No offline materialization (this is what makes the old
+# starvla_train_pi_qwen3vl_robocasa_mixed.yaml wrong: its subtask half was the
+# stale pre-materialized `subtask_atomic/lerobot` with the old 780-label vocab).
+#
+# Both halves resolve relative paths under the unified shared dataset root.
+# STARVLA_ROBOCASA_ATOMIC_ROOT can point atomic entries at a separate tree.
+#
+# Usage / verification gates: docs/robocasa_atomic_subtask_mix.md
+run_id: pi_qwen3vl_robocasa_atomic_subtask_mix
+run_root_dir: results/Checkpoints_robocasa_atomic_subtask_mix
+seed: 42
+wandb_entity: your_wandb_entity
+wandb_project: starvla_pi_robocasa_mixed
+is_debug: false
+
+# Identical to starvla_train_pi_qwen3vl_robocasa_subtask_composite.yaml. Kept
+# verbatim on purpose: this is the architecture that reached action loss 0.024 at
+# 250k steps, and the step-150k checkpoint below has exactly these shapes. Note that
+# QwenPI overwrites vl_hidden_dim / cross_attention_dim / num_layers at runtime
+# from the loaded VLM (-> 2560 / 2560 / 36), so the values here are only defaults.
+framework:
+  name: QwenPI
+  qwenvl:
+    base_vlm: Qwen/Qwen3-VL-4B-Instruct
+    attn_implementation: flash_attention_2
+    vl_hidden_dim: 2048
+  dino:
+    dino_backbone: dinov2_vits14
+  action_model:
+    action_model_type: DiT-B
+    hidden_size: 1024
+    add_pos_embed: true
+    max_seq_len: 1024
+    action_dim: 12
+    state_dim: 16
+    future_action_window_size: 49
+    action_horizon: 50
+    past_action_window_size: 0
+    repeated_diffusion_steps: 2
+    noise_beta_alpha: 1.5
+    noise_beta_beta: 1.0
+    noise_s: 0.999
+    num_timestep_buckets: 1000
+    num_inference_timesteps: 10
+    num_target_vision_tokens: 32
+    diffusion_model_cfg:
+      cross_attention_dim: 2048
+      dropout: 0.2
+      final_dropout: true
+      interleave_self_attention: true
+      norm_type: ada_norm
+      num_layers: 16
+      output_dim: 2560
+      positional_embeddings: null
+
+datasets:
+  vla_data:
+    dataset_py: lerobot_datasets
+    include_state: true
+    # Unified root for atomic and online-subtask datasets.
+    data_root_dir: ./playground/Datasets/robocasa_datasets_with_subtask/v1.0
+    data_mix: robocasa_atomic_and_subtask_composite
+    action_type: delta_ee
+    per_device_batch_size: 8
+    load_all_data_for_training: true
+    obs_image_size: [224, 224]
+    # GLOBAL flag: applied to every dataset in the mixture. The composite half has
+    # `subtask_idx` and gets real per-segment clipping; the atomic half has no such
+    # column and falls back to "one segment == the whole episode"
+    # (datasets.py::_subtask_segment_bounds), which reproduces the
+    # subtask_segment_column-is-None behaviour exactly. Do NOT run this mixture on
+    # a build without that fallback -- the atomic half would be dropped silently.
+    subtask_segment_column: subtask_idx
+    # Trailing "task complete" segment holds no useful actions. Matches no task
+    # label in the atomic datasets' tasks.jsonl, so for them it only emits a
+    # warning and drops nothing -- but it does change the steps-cache filename
+    # hash, so the atomic caches are rebuilt once. Pre-warm with
+    # scripts/precompute_lerobot_caches.py.
+    subtask_drop_stages: ["done"]
+    # Effective weight = mixture_weight * n_frames. The atomic/subtask split is set
+    # by SUBTASK_WEIGHT in the mixture file, not here.
+    balance_dataset_weights: true
+    dataset_weight_power: 1.0
+    no_replacement: true
+    num_workers: 2
+    persistent_workers: false
+    prefetch_factor: 2
+
+trainer:
+  # Optional warm start: --trainer.pretrained_checkpoint <verified-path>.
+  pretrained_checkpoint: null
+  # Must stay false so _init_checkpointing takes the pretrained_checkpoint branch.
+  # Flip to true only to resume THIS run from its own results/.../checkpoints dir.
+  is_resume: false
+
+  # ---- fix 2: these are now honoured as written ----
+  # setup_optimizer_and_scheduler scales the horizon by accelerator.num_processes
+  # to cancel AcceleratedScheduler's internal per-process stepping, so these are
+  # real global optimizer steps and no longer need hand-multiplying by world_size.
+  max_train_steps: 150000
+  num_warmup_steps: 1000
+
+  save_interval: 5000
+  eval_interval: 100
+  learning_rate:
+    base: 2.5e-05
+    qwen_vl_interface: 2.5e-05
+    action_model: 1.0e-04
+  lr_scheduler_type: cosine_with_min_lr
+  scheduler_specific_kwargs:
+    min_lr: 2.5e-06
+  freeze_modules: ''
+  loss_scale:
+    vla: 1.0
+    vlm: 0.0
+  max_grad_norm: 1.0
+  weight_decay: 0.0
+  logging_frequency: 10
+  gradient_clipping: 1.0
+  gradient_accumulation_steps: 1
+  optimizer:
+    name: AdamW
+    betas: [0.9, 0.95]
+    eps: 1.0e-08
+    weight_decay: 1.0e-08
+  save_format: pt
