@@ -21,8 +21,8 @@
 
 🚧 **Coming soon.** We plan to release the following components:
 
-- [ ] **Subtask VLA training code** — Training scripts and configurations for subtask vla.
-- [ ] **Subtask VLA evaluation** — Evaluation scripts and benchmark configurations for subtask vla.
+- [x] **Subtask VLA training code** — Training scripts and configurations for subtask vla.
+- [x] **Subtask VLA evaluation** — Evaluation scripts and benchmark configurations for subtask vla.
 - [ ] **Subtask VLA checkpoint** 
 - [ ] **Agentic robot system** — High-level planner, skill library, adaptive visual memory, and geometric adjustment tools.
 - [ ] **System evaluation** — Task definitions, evaluation scripts, and episode seeds for long-horizon mobile manipulation.
