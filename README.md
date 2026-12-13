@@ -23,7 +23,7 @@
 
 - [x] **Subtask VLA training code** — Training scripts and configurations for subtask vla.
 - [x] **Subtask VLA evaluation** — Evaluation scripts and benchmark configurations for subtask vla.
-- [ ] **Subtask VLA checkpoint** 
+- [x] **Subtask VLA checkpoint** — Pretrained Subtask VLA checkpoint and model card on Hugging Face: [wzx999/Cracking-Mobile-Manipulation-Subtask-VLA](https://huggingface.co/wzx999/Cracking-Mobile-Manipulation-Subtask-VLA).
 - [ ] **Agentic robot system** — High-level planner, skill library, adaptive visual memory, and geometric adjustment tools.
 - [ ] **System evaluation** — Task definitions, evaluation scripts, and episode seeds for long-horizon mobile manipulation.
 - [ ] **Setup and reproduction guide** — Environment setup and instructions for running the released components.
