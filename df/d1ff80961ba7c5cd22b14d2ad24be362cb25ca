@@ -1,0 +1,14 @@
+README.md
+  h_5c2fa452ac2d64 26
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.8",
+  "base_commit_sha": "dfd1ff80961ba7c5cd22b14d2ad24be362cb25ca",
+  "prompts": {},
+  "humans": {
+    "h_5c2fa452ac2d64": {
+      "author": "Zixuan-Wang99 <89724938+Zixuan-Wang99@users.noreply.github.com>"
+    }
+  }
+}
