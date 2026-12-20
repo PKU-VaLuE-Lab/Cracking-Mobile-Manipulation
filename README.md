@@ -10,8 +10,8 @@
   <a href="./Cracking_Mobile_Manipulation__From_Failure_Diagnosis_to_Agentic_Robot_System.pdf">
     <img alt="Preprint PDF" src="https://img.shields.io/badge/Paper-Preprint%20PDF-b31b1b?style=for-the-badge&logo=adobeacrobatreader&logoColor=white">
   </a>
-  <a href="#-release-status">
-    <img alt="Code coming soon" src="https://img.shields.io/badge/Code-Coming%20Soon-f59e0b?style=for-the-badge&logo=github&logoColor=white">
+  <a href="#-release">
+    <img alt="Code Released" src="https://img.shields.io/badge/Code-Released-16a34a?style=for-the-badge&logo=github&logoColor=white">
   </a>
 </p>
 
@@ -19,14 +19,14 @@
 
 ## 🧭 Release
 
-🚧 **Coming soon.** We plan to release the following components:
+All components are now released across dedicated branches:
 
-- [x] **Subtask VLA training code** — Training scripts and configurations for subtask vla.
-- [x] **Subtask VLA evaluation** — Evaluation scripts and benchmark configurations for subtask vla.
+- [x] **Subtask VLA training code** — Training scripts and configurations for Subtask VLA ([`training_subtask_vla`](https://github.com/PKU-VaLuE-Lab/Cracking-Mobile-Manipulation/tree/training_subtask_vla)).
+- [x] **Subtask VLA evaluation** — Evaluation scripts and benchmark configurations for Subtask VLA ([`training_subtask_vla`](https://github.com/PKU-VaLuE-Lab/Cracking-Mobile-Manipulation/tree/training_subtask_vla)).
 - [x] **Subtask VLA checkpoint** — Pretrained Subtask VLA checkpoint and model card on Hugging Face: [wzx999/Cracking-Mobile-Manipulation-Subtask-VLA](https://huggingface.co/wzx999/Cracking-Mobile-Manipulation-Subtask-VLA).
-- [ ] **Agentic robot system** — High-level planner, skill library, adaptive visual memory, and geometric adjustment tools.
-- [ ] **System evaluation** — Task definitions, evaluation scripts, and episode seeds for long-horizon mobile manipulation.
-- [ ] **Setup and reproduction guide** — Environment setup and instructions for running the released components.
+- [x] **Agentic robot system** — High-level planner, demonstration skill library (all 32 composite tasks), adaptive visual memory (`Qwen3.8-27B`), and RGB-D geometric adjustment tools (`Grounding DINO` + `SAM`) ([`agentic_system`](https://github.com/PKU-VaLuE-Lab/Cracking-Mobile-Manipulation/tree/agentic_system)).
+- [x] **System evaluation** — Canonical 20 mobile-manipulation / 32 composite task registries, evaluation runner, and episode seed presets ([`agentic_system`](https://github.com/PKU-VaLuE-Lab/Cracking-Mobile-Manipulation/tree/agentic_system)).
+- [x] **Setup and reproduction guide** — Multi-environment setup, service launchers, and reproduction instructions ([`agentic_system/README.md`](https://github.com/PKU-VaLuE-Lab/Cracking-Mobile-Manipulation/blob/agentic_system/README.md), [`docs/SETUP.md`](https://github.com/PKU-VaLuE-Lab/Cracking-Mobile-Manipulation/blob/agentic_system/docs/SETUP.md)).
 
 
 ## Overview
