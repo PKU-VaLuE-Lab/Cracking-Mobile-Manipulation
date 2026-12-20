@@ -57,9 +57,21 @@ def _sanitize_tool_payload(res: Any) -> dict[str, Any]:
         return {"result": str(res), "images_b64": {}}
     out: dict[str, Any] = {}
     images_b64: dict[str, str] = {}
+    raw_img_list: list[bytes] = []
 
     for k, v in res.items():
-        if k in ("success", "terminated", "task_progress", "_episode_succeeded"):
+        if k in (
+            "success",
+            "terminated",
+            "task_progress",
+            "_episode_succeeded",
+            "_image_bytes",
+            "_image_path",
+            "_finish",
+        ):
+            continue
+        if k == "_image_list" and isinstance(v, list):
+            raw_img_list = [x for x in v if isinstance(x, (bytes, bytearray))]
             continue
         if k == "frames" and isinstance(v, list):
             frame_list = []
@@ -75,6 +87,8 @@ def _sanitize_tool_payload(res: Any) -> dict[str, Any]:
                         }
                     )
             out["retrieved_frames"] = frame_list
+        elif k == "retrieved_frames" and isinstance(v, list):
+            out["retrieved_frames"] = [dict(item) if isinstance(item, dict) else item for item in v]
         elif k == "images" and isinstance(v, dict):
             for cam, path in v.items():
                 enc = _encode_image_path_b64(path)
@@ -89,8 +103,16 @@ def _sanitize_tool_payload(res: Any) -> dict[str, Any]:
             nested = _sanitize_tool_payload(v)
             images_b64.update(nested.pop("images_b64", {}))
             out["tool_result"] = nested
+        elif isinstance(v, (bytes, bytearray)):
+            continue
         else:
             out[k] = v
+
+    # Attach recalled memory frame JPEGs from toolkit._image_list onto retrieved_frames
+    if raw_img_list and isinstance(out.get("retrieved_frames"), list):
+        for item, raw in zip(out["retrieved_frames"], raw_img_list):
+            if isinstance(item, dict) and "jpeg_b64" not in item:
+                item["jpeg_b64"] = base64.b64encode(bytes(raw)).decode("ascii")
 
     out["images_b64"] = images_b64
     return out
