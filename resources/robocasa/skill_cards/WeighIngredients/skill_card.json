@@ -1,0 +1,66 @@
+{
+  "schema_version": 1,
+  "task_name": "WeighIngredients",
+  "task_goal": "Pick the jam and place it on the digital scale for weighing, and close the cabinet.",
+  "source_episode_index": 0,
+  "num_demo_frames": 417,
+  "subtask_plan": [
+    {
+      "instruction": "pick up the jam from the cabinet",
+      "stage": "pick",
+      "start_frame": 0,
+      "end_frame": 99,
+      "num_frames": 100,
+      "index": 1
+    },
+    {
+      "instruction": "place the jam on the digital scale",
+      "stage": "place",
+      "start_frame": 100,
+      "end_frame": 191,
+      "num_frames": 92,
+      "index": 2
+    },
+    {
+      "instruction": "close the cabinet",
+      "stage": "execute",
+      "start_frame": 192,
+      "end_frame": 398,
+      "num_frames": 207,
+      "index": 3
+    }
+  ],
+  "completion_criteria": [
+    "Overall task goal is visually satisfied: Pick the jam and place it on the digital scale for weighing, and close the cabinet.",
+    "Subtask 1 completed visually: pick up the jam from the cabinet.",
+    "Subtask 2 completed visually: place the jam on the digital scale.",
+    "Subtask 3 completed visually: close the cabinet.",
+    "No required target object has been dropped on the floor or left misplaced."
+  ],
+  "keyframes": [
+    {
+      "subtask_index": 1,
+      "instruction": "pick up the jam from the cabinet",
+      "start_frame": 0,
+      "mid_frame": 49,
+      "end_frame": 99,
+      "grid_image": "seg_01.jpg"
+    },
+    {
+      "subtask_index": 2,
+      "instruction": "place the jam on the digital scale",
+      "start_frame": 100,
+      "mid_frame": 145,
+      "end_frame": 191,
+      "grid_image": "seg_02.jpg"
+    },
+    {
+      "subtask_index": 3,
+      "instruction": "close the cabinet",
+      "start_frame": 192,
+      "mid_frame": 295,
+      "end_frame": 398,
+      "grid_image": "seg_03.jpg"
+    }
+  ]
+}

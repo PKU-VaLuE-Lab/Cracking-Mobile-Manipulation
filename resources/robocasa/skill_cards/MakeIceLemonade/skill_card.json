@@ -1,0 +1,148 @@
+{
+  "schema_version": 1,
+  "task_name": "MakeIceLemonade",
+  "task_goal": "Grab a lemon wedge from the fridge and one ice cube from the ice bowl, and put them in the glass of lemonade.",
+  "source_episode_index": 0,
+  "num_demo_frames": 903,
+  "subtask_plan": [
+    {
+      "instruction": "navigate to the counter with the lemonade glass",
+      "stage": "navigate",
+      "start_frame": 0,
+      "end_frame": 52,
+      "num_frames": 53,
+      "index": 1
+    },
+    {
+      "instruction": "pick up an ice cube from the bowl",
+      "stage": "pick",
+      "start_frame": 53,
+      "end_frame": 176,
+      "num_frames": 124,
+      "index": 2
+    },
+    {
+      "instruction": "place the ice cube in the glass of lemonade",
+      "stage": "place",
+      "start_frame": 177,
+      "end_frame": 253,
+      "num_frames": 77,
+      "index": 3
+    },
+    {
+      "instruction": "navigate to the fridge",
+      "stage": "navigate",
+      "start_frame": 254,
+      "end_frame": 347,
+      "num_frames": 94,
+      "index": 4
+    },
+    {
+      "instruction": "open the fridge door",
+      "stage": "execute",
+      "start_frame": 348,
+      "end_frame": 480,
+      "num_frames": 133,
+      "index": 5
+    },
+    {
+      "instruction": "pick up the lemon wedge from the fridge",
+      "stage": "pick",
+      "start_frame": 481,
+      "end_frame": 692,
+      "num_frames": 212,
+      "index": 6
+    },
+    {
+      "instruction": "navigate to the counter with the lemonade glass",
+      "stage": "navigate",
+      "start_frame": 693,
+      "end_frame": 760,
+      "num_frames": 68,
+      "index": 7
+    },
+    {
+      "instruction": "place the lemon wedge in the glass of lemonade",
+      "stage": "place",
+      "start_frame": 761,
+      "end_frame": 884,
+      "num_frames": 124,
+      "index": 8
+    }
+  ],
+  "completion_criteria": [
+    "Overall task goal is visually satisfied: Grab a lemon wedge from the fridge and one ice cube from the ice bowl, and put them in the glass of lemonade.",
+    "Subtask 2 completed visually: pick up an ice cube from the bowl.",
+    "Subtask 3 completed visually: place the ice cube in the glass of lemonade.",
+    "Subtask 5 completed visually: open the fridge door.",
+    "Subtask 6 completed visually: pick up the lemon wedge from the fridge.",
+    "Subtask 8 completed visually: place the lemon wedge in the glass of lemonade.",
+    "No required target object has been dropped on the floor or left misplaced."
+  ],
+  "keyframes": [
+    {
+      "subtask_index": 1,
+      "instruction": "navigate to the counter with the lemonade glass",
+      "start_frame": 0,
+      "mid_frame": 26,
+      "end_frame": 52,
+      "grid_image": "seg_01.jpg"
+    },
+    {
+      "subtask_index": 2,
+      "instruction": "pick up an ice cube from the bowl",
+      "start_frame": 53,
+      "mid_frame": 114,
+      "end_frame": 176,
+      "grid_image": "seg_02.jpg"
+    },
+    {
+      "subtask_index": 3,
+      "instruction": "place the ice cube in the glass of lemonade",
+      "start_frame": 177,
+      "mid_frame": 215,
+      "end_frame": 253,
+      "grid_image": "seg_03.jpg"
+    },
+    {
+      "subtask_index": 4,
+      "instruction": "navigate to the fridge",
+      "start_frame": 254,
+      "mid_frame": 300,
+      "end_frame": 347,
+      "grid_image": "seg_04.jpg"
+    },
+    {
+      "subtask_index": 5,
+      "instruction": "open the fridge door",
+      "start_frame": 348,
+      "mid_frame": 414,
+      "end_frame": 480,
+      "grid_image": "seg_05.jpg"
+    },
+    {
+      "subtask_index": 6,
+      "instruction": "pick up the lemon wedge from the fridge",
+      "start_frame": 481,
+      "mid_frame": 586,
+      "end_frame": 692,
+      "grid_image": "seg_06.jpg"
+    },
+    {
+      "subtask_index": 7,
+      "instruction": "navigate to the counter with the lemonade glass",
+      "start_frame": 693,
+      "mid_frame": 726,
+      "end_frame": 760,
+      "grid_image": "seg_07.jpg"
+    },
+    {
+      "subtask_index": 8,
+      "instruction": "place the lemon wedge in the glass of lemonade",
+      "start_frame": 761,
+      "mid_frame": 822,
+      "end_frame": 884,
+      "grid_image": "seg_08.jpg"
+    }
+  ]
+}

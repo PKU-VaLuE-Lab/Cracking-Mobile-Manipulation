@@ -1,0 +1,18 @@
+__pycache__/
+*.py[cod]
+*.egg-info/
+
+# Local run outputs and checkpoints.
+logs/
+runs/
+/checkpoints/
+/playground/
+/results/
+MUJOCO_LOG.TXT
+
+uv.lock
+build/
+dist/
+.pytest_cache/
+.venv*/
+.claude/settings.json

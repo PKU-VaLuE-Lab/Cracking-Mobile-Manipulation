@@ -1,0 +1,49 @@
+{
+  "schema_version": 1,
+  "task_name": "CuttingToolSelection",
+  "task_goal": "Place the appropriate cutting tool for cutting the cucumber skin on the cutting board.",
+  "source_episode_index": 0,
+  "num_demo_frames": 244,
+  "subtask_plan": [
+    {
+      "instruction": "pick up the peeler from the right open drawer",
+      "stage": "pick",
+      "start_frame": 0,
+      "end_frame": 150,
+      "num_frames": 151,
+      "index": 1
+    },
+    {
+      "instruction": "place the peeler on the cutting board",
+      "stage": "place",
+      "start_frame": 151,
+      "end_frame": 217,
+      "num_frames": 67,
+      "index": 2
+    }
+  ],
+  "completion_criteria": [
+    "Overall task goal is visually satisfied: Place the appropriate cutting tool for cutting the cucumber skin on the cutting board.",
+    "Subtask 1 completed visually: pick up the peeler from the right open drawer.",
+    "Subtask 2 completed visually: place the peeler on the cutting board.",
+    "No required target object has been dropped on the floor or left misplaced."
+  ],
+  "keyframes": [
+    {
+      "subtask_index": 1,
+      "instruction": "pick up the peeler from the right open drawer",
+      "start_frame": 0,
+      "mid_frame": 75,
+      "end_frame": 150,
+      "grid_image": "seg_01.jpg"
+    },
+    {
+      "subtask_index": 2,
+      "instruction": "place the peeler on the cutting board",
+      "start_frame": 151,
+      "mid_frame": 184,
+      "end_frame": 217,
+      "grid_image": "seg_02.jpg"
+    }
+  ]
+}

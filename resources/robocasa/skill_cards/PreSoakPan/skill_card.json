@@ -1,0 +1,100 @@
+{
+  "schema_version": 1,
+  "task_name": "PreSoakPan",
+  "task_goal": "Pick the pan and sponge and place them into the sink. Then turn on the water.",
+  "source_episode_index": 0,
+  "num_demo_frames": 549,
+  "subtask_plan": [
+    {
+      "instruction": "pick up the pan from the counter",
+      "stage": "pick",
+      "start_frame": 0,
+      "end_frame": 90,
+      "num_frames": 91,
+      "index": 1
+    },
+    {
+      "instruction": "place the pan in the sink",
+      "stage": "place",
+      "start_frame": 91,
+      "end_frame": 190,
+      "num_frames": 100,
+      "index": 2
+    },
+    {
+      "instruction": "pick up the sponge from the counter",
+      "stage": "pick",
+      "start_frame": 191,
+      "end_frame": 278,
+      "num_frames": 88,
+      "index": 3
+    },
+    {
+      "instruction": "place the sponge in the sink",
+      "stage": "place",
+      "start_frame": 279,
+      "end_frame": 341,
+      "num_frames": 63,
+      "index": 4
+    },
+    {
+      "instruction": "turn on the sink faucet",
+      "stage": "execute",
+      "start_frame": 342,
+      "end_frame": 532,
+      "num_frames": 191,
+      "index": 5
+    }
+  ],
+  "completion_criteria": [
+    "Overall task goal is visually satisfied: Pick the pan and sponge and place them into the sink. Then turn on the water.",
+    "Subtask 1 completed visually: pick up the pan from the counter.",
+    "Subtask 2 completed visually: place the pan in the sink.",
+    "Subtask 3 completed visually: pick up the sponge from the counter.",
+    "Subtask 4 completed visually: place the sponge in the sink.",
+    "Subtask 5 completed visually: turn on the sink faucet.",
+    "No required target object has been dropped on the floor or left misplaced."
+  ],
+  "keyframes": [
+    {
+      "subtask_index": 1,
+      "instruction": "pick up the pan from the counter",
+      "start_frame": 0,
+      "mid_frame": 45,
+      "end_frame": 90,
+      "grid_image": "seg_01.jpg"
+    },
+    {
+      "subtask_index": 2,
+      "instruction": "place the pan in the sink",
+      "start_frame": 91,
+      "mid_frame": 140,
+      "end_frame": 190,
+      "grid_image": "seg_02.jpg"
+    },
+    {
+      "subtask_index": 3,
+      "instruction": "pick up the sponge from the counter",
+      "start_frame": 191,
+      "mid_frame": 234,
+      "end_frame": 278,
+      "grid_image": "seg_03.jpg"
+    },
+    {
+      "subtask_index": 4,
+      "instruction": "place the sponge in the sink",
+      "start_frame": 279,
+      "mid_frame": 310,
+      "end_frame": 341,
+      "grid_image": "seg_04.jpg"
+    },
+    {
+      "subtask_index": 5,
+      "instruction": "turn on the sink faucet",
+      "start_frame": 342,
+      "mid_frame": 437,
+      "end_frame": 532,
+      "grid_image": "seg_05.jpg"
+    }
+  ]
+}

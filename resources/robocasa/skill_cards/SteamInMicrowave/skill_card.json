@@ -1,0 +1,133 @@
+{
+  "schema_version": 1,
+  "task_name": "SteamInMicrowave",
+  "task_goal": "Pick the onion from the sink and place it in the bowl. Then pick the bowl and place it in the microwave. Then close the microwave door and press the start button.",
+  "source_episode_index": 0,
+  "num_demo_frames": 1102,
+  "subtask_plan": [
+    {
+      "instruction": "pick up the onion from the sink",
+      "stage": "pick",
+      "start_frame": 0,
+      "end_frame": 157,
+      "num_frames": 158,
+      "index": 1
+    },
+    {
+      "instruction": "place the onion in the bowl",
+      "stage": "place",
+      "start_frame": 158,
+      "end_frame": 318,
+      "num_frames": 161,
+      "index": 2
+    },
+    {
+      "instruction": "pick up the bowl",
+      "stage": "pick",
+      "start_frame": 319,
+      "end_frame": 407,
+      "num_frames": 89,
+      "index": 3
+    },
+    {
+      "instruction": "navigate to the microwave",
+      "stage": "navigate",
+      "start_frame": 408,
+      "end_frame": 658,
+      "num_frames": 251,
+      "index": 4
+    },
+    {
+      "instruction": "place the bowl in the microwave",
+      "stage": "place",
+      "start_frame": 659,
+      "end_frame": 755,
+      "num_frames": 97,
+      "index": 5
+    },
+    {
+      "instruction": "close the microwave door",
+      "stage": "execute",
+      "start_frame": 756,
+      "end_frame": 945,
+      "num_frames": 190,
+      "index": 6
+    },
+    {
+      "instruction": "turn on the microwave",
+      "stage": "execute",
+      "start_frame": 946,
+      "end_frame": 1085,
+      "num_frames": 140,
+      "index": 7
+    }
+  ],
+  "completion_criteria": [
+    "Overall task goal is visually satisfied: Pick the onion from the sink and place it in the bowl. Then pick the bowl and place it in the microwave. Then close the microwave door and press the start button.",
+    "Subtask 1 completed visually: pick up the onion from the sink.",
+    "Subtask 2 completed visually: place the onion in the bowl.",
+    "Subtask 3 completed visually: pick up the bowl.",
+    "Subtask 5 completed visually: place the bowl in the microwave.",
+    "Subtask 6 completed visually: close the microwave door.",
+    "Subtask 7 completed visually: turn on the microwave.",
+    "No required target object has been dropped on the floor or left misplaced."
+  ],
+  "keyframes": [
+    {
+      "subtask_index": 1,
+      "instruction": "pick up the onion from the sink",
+      "start_frame": 0,
+      "mid_frame": 78,
+      "end_frame": 157,
+      "grid_image": "seg_01.jpg"
+    },
+    {
+      "subtask_index": 2,
+      "instruction": "place the onion in the bowl",
+      "start_frame": 158,
+      "mid_frame": 238,
+      "end_frame": 318,
+      "grid_image": "seg_02.jpg"
+    },
+    {
+      "subtask_index": 3,
+      "instruction": "pick up the bowl",
+      "start_frame": 319,
+      "mid_frame": 363,
+      "end_frame": 407,
+      "grid_image": "seg_03.jpg"
+    },
+    {
+      "subtask_index": 4,
+      "instruction": "navigate to the microwave",
+      "start_frame": 408,
+      "mid_frame": 533,
+      "end_frame": 658,
+      "grid_image": "seg_04.jpg"
+    },
+    {
+      "subtask_index": 5,
+      "instruction": "place the bowl in the microwave",
+      "start_frame": 659,
+      "mid_frame": 707,
+      "end_frame": 755,
+      "grid_image": "seg_05.jpg"
+    },
+    {
+      "subtask_index": 6,
+      "instruction": "close the microwave door",
+      "start_frame": 756,
+      "mid_frame": 850,
+      "end_frame": 945,
+      "grid_image": "seg_06.jpg"
+    },
+    {
+      "subtask_index": 7,
+      "instruction": "turn on the microwave",
+      "start_frame": 946,
+      "mid_frame": 1015,
+      "end_frame": 1085,
+      "grid_image": "seg_07.jpg"
+    }
+  ]
+}

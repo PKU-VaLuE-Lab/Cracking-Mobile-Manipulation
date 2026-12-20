@@ -1,0 +1,1083 @@
+"""Codex SDK planner.
+
+A thin, SDK-first backend. ``solve()`` prepares artifacts, drives one Codex
+SDK turn, and assembles a ``PlannerResult``. RPent tools are exposed via an
+in-process HTTP MCP server (``HttpMcpServer``) so the Codex binary can reach
+the shared toolkit without spawning a subprocess; this backend does not
+register tools in process. Event rendering and stats live in a single
+``_Recorder``. Compare with ``claude_code.py`` which uses the in-process
+``create_sdk_mcp_server`` instead of an HTTP transport.
+"""
+
+from __future__ import annotations
+
+import asyncio
+import contextlib
+import json
+import os
+import queue
+import tempfile
+import threading
+import time
+from dataclasses import dataclass, field
+from pathlib import Path
+from typing import Any
+
+import openai_codex
+
+from rpent.cli.tui import next_user_line
+from rpent.dashboard.events import (
+    DashboardEventSink,
+    TranscriptEvent,
+    UsageEvent,
+)
+from rpent.dashboard.interaction import DashboardInteractionPort
+from rpent.dashboard.planner_control import DashboardPlannerControl
+from rpent.planner.base import PlannerResult, strip_mcp_prefix
+from rpent.planner.utils.http_mcp_server import HttpMcpServer
+from rpent.tools.toolkit import Toolkit
+from rpent.utils.config import get_repo_root
+from rpent.utils.logging import get_logger
+
+logger = get_logger("codex")
+
+PROVIDER_ID = "rpent_proxy"
+PROVIDER_ENV_KEY = "RPENT_CODEX_PROVIDER_KEY"
+
+#: Sent when a turn ends without ``finish`` and budget remains. Deliberately
+#: content-free about the task: it must not hint at what to do next, only that
+#: stopping was not an option.
+_CONTINUE_PROMPT = (
+    "Your turn ended but you have not called `finish` yet and you still have "
+    "budget left. Do not restate your plan. Either take the next concrete action "
+    "with a tool, or call `finish` with the honest status if the episode is "
+    "genuinely unrecoverable."
+)
+
+# ---------------------------------------------------------------------------
+# Public backend
+# ---------------------------------------------------------------------------
+
+
+class CodexPlanner:
+    """Planner backed by the OpenAI Codex Python SDK."""
+
+    def __init__(
+        self,
+        *,
+        output_dir: str,
+        dashboard_events: DashboardEventSink,
+        repo_root: str | Path | None = None,
+        timeout_s: int = 600,
+        extra_dirs: list[str] | None = None,
+        output_path: str | Path | None = None,
+        model: str | None = None,
+        no_images: bool = False,
+    ):
+        """Initialize the Codex SDK backend."""
+        self._output_dir = str(output_dir)
+        self._repo_root = str(repo_root) if repo_root else str(get_repo_root())
+        self._timeout_s = timeout_s
+        self._extra_dirs = extra_dirs or []
+        self._output_path = Path(output_path) if output_path else None
+        self._model = model or os.environ.get("CODEX_MODEL", None)
+        self._base_url = os.environ.get("CODEX_BASE_URL", None)
+        self._api_key = os.environ.get("CODEX_API_KEY", None)
+        self._dashboard_events = dashboard_events
+        self._no_images = bool(no_images)
+        self._turn_options = {
+            "approval_mode": openai_codex.ApprovalMode.deny_all,
+            "cwd": self._repo_root,
+            "model": self._model,
+            "sandbox": openai_codex.Sandbox.full_access,
+        }
+
+    def solve(
+        self,
+        *,
+        system_prompt: str,
+        user_message: str,
+        toolkit: Toolkit,
+        max_turns: int,
+        input_queue: queue.Queue[str | None] | None = None,
+        dashboard_interaction: DashboardInteractionPort | None = None,
+    ) -> PlannerResult:
+        """Run one or more Codex SDK turns for the given prompt."""
+        if input_queue is not None and dashboard_interaction is not None:
+            raise ValueError(
+                "input_queue and dashboard_interaction cannot be used together"
+            )
+        prompt = f"{system_prompt}\n\n{user_message}" if system_prompt else user_message
+        if dashboard_interaction is not None:
+            return asyncio.run(
+                self._solve_dashboard(
+                    prompt=prompt,
+                    initial_user_text=user_message,
+                    toolkit=toolkit,
+                    max_turns=max_turns,
+                    interaction=dashboard_interaction,
+                )
+            )
+        output_path, raw_stream_path, last_message_path = self._output_paths()
+        recorder = _Recorder(
+            max_turns=max_turns,
+            dashboard_events=self._dashboard_events,
+            action_tools=_action_tools(toolkit),
+        )
+        state: dict[str, Any] = {}
+
+        # Start the in-thread MCP HTTP server so Codex can reach the
+        # shared toolkit without spawning a subprocess.
+        mcp_server = HttpMcpServer(toolkit, no_images=self._no_images)
+        mcp_url = mcp_server.start()
+        logger.info("mcp http endpoint: %s", mcp_url)
+
+        model_desc = self._model or "(configured default)"
+        logger.info("prompt: %d chars", len(prompt))
+        logger.info("output_dir: %s", self._output_dir)
+        logger.info(
+            "invoking Codex SDK model %s (timeout=%ds)",
+            model_desc,
+            self._timeout_s,
+        )
+
+        started = time.time()
+        worker = threading.Thread(
+            target=self._run_session,
+            args=(
+                prompt,
+                output_path,
+                raw_stream_path,
+                last_message_path,
+                recorder,
+                state,
+                mcp_url,
+                input_queue,
+            ),
+            name="codex-sdk",
+            daemon=True,
+        )
+        worker.start()
+        error: str | None = None
+        try:
+            worker.join(timeout=self._timeout_s)
+
+            if worker.is_alive():
+                error = f"Codex SDK timed out after {self._timeout_s}s"
+                _interrupt(state)
+                # The session runs on a DAEMON thread, so interrupting the codex
+                # turn does not stop a tool already executing inside
+                # toolkit.execute_tool -- a 70-chunk rollout keeps stepping the
+                # simulator. Without this, the caller's teardown ran concurrently
+                # with a live rollout: reading the step trace while it was being
+                # appended to, reassigning the frame buffer under record_frame(),
+                # and letting the tool's own post-call dump_state rewrite
+                # states.json after the verdict had been derived from it.
+                # api_loop and the dashboard path already did this; the terminal
+                # codex path was the one that did not.
+                if not toolkit.cancel_active_and_wait(timeout_s=30.0):
+                    logger.warning(
+                        "in-flight tool still running 30s after the timeout; "
+                        "teardown may race it"
+                    )
+                rendered = f"\n[codex-planner] {error}\n"
+                with open(output_path, "a") as out_f:
+                    out_f.write(rendered)
+                with open(raw_stream_path, "a") as raw_f:
+                    _write_jsonl(raw_f, {"type": "timeout", "message": error})
+                logger.info(rendered.rstrip())
+                worker.join(timeout=15)
+            elif "error" in state:
+                exc = state["error"]
+                error = f"{type(exc).__name__}: {exc}"
+                rendered = f"\n[codex-planner] {error}\n"
+                with open(output_path, "a") as out_f:
+                    out_f.write(rendered)
+                with open(raw_stream_path, "a") as raw_f:
+                    _write_jsonl(raw_f, {"type": "error", "message": error})
+                logger.info(rendered.rstrip())
+        finally:
+            mcp_server.stop()
+
+        elapsed = time.time() - started
+        text = state.get("text", "") or output_path.read_text(errors="replace")
+        error = error or recorder.error
+
+        logger.info("Codex SDK finished in %.1fs", elapsed)
+        logger.info("output: %s", output_path)
+        logger.info("raw stream: %s", raw_stream_path)
+
+        return PlannerResult(
+            finish_result=recorder.finish_result,
+            messages=[{"role": "codex_sdk", "content": text}],
+            stats={
+                "backend": "codex_sdk",
+                "elapsed_s": round(elapsed, 1),
+                "output_chars": len(text),
+                "output_path": str(output_path),
+                "raw_stream_path": str(raw_stream_path),
+                "last_message_path": str(last_message_path),
+                "last_message_chars": len(recorder.final_response or ""),
+                "turn_limit_reached": bool(state.get("turn_limit")),
+                **recorder.stats(),
+            },
+            error=error,
+        )
+
+    # -- internal session --------------------------------------------------
+
+    def _output_paths(self) -> tuple[Path, Path, Path]:
+        if self._output_path is None:
+            with tempfile.NamedTemporaryFile(
+                mode="w", suffix=".out", prefix="codex_sdk_task_", delete=False
+            ) as file_obj:
+                output_path = Path(file_obj.name)
+        else:
+            output_path = self._output_path
+            output_path.parent.mkdir(parents=True, exist_ok=True)
+        return (
+            output_path,
+            output_path.with_suffix(output_path.suffix + ".stream.jsonl"),
+            output_path.with_suffix(output_path.suffix + ".last"),
+        )
+
+    def _run_session(
+        self,
+        prompt: str,
+        output_path: Path,
+        raw_stream_path: Path,
+        last_message_path: Path,
+        recorder: "_Recorder",
+        state: dict[str, Any],
+        mcp_url: str,
+        input_queue: "queue.Queue[str | None] | None" = None,
+    ) -> None:
+        try:
+            chunks: list[str] = []
+            with openai_codex.Codex(config=self._build_config(mcp_url)) as codex:
+                state["codex"] = codex
+                thread = codex.thread_start(**self._turn_options)
+                state["thread"] = thread
+
+                with (
+                    open(output_path, "w") as out_f,
+                    open(raw_stream_path, "w") as raw_f,
+                ):
+                    write_lock = threading.Lock()
+
+                    turn = thread.turn(prompt, **self._turn_options)
+                    state["turn"] = turn
+
+                    stop_steer: threading.Event | None = None
+                    if input_queue is not None:
+                        stop_steer = threading.Event()
+
+                        def _steer() -> None:
+                            while True:
+                                nxt = next_user_line(input_queue)
+                                if stop_steer.is_set():
+                                    return
+                                if nxt is None:
+                                    try:
+                                        turn.interrupt()
+                                    except Exception:
+                                        pass
+                                    return
+                                rendered = f"\n[user] {nxt}\n"
+                                with write_lock:
+                                    chunks.append(rendered)
+                                    out_f.write(rendered)
+                                    out_f.flush()
+                                logger.info(rendered.strip())
+                                try:
+                                    turn.steer(nxt)
+                                except Exception as e:
+                                    rendered = f"\n[codex-planner] steer failed: {e}\n"
+                                    with write_lock:
+                                        chunks.append(rendered)
+                                        out_f.write(rendered)
+                                        out_f.flush()
+                                    logger.info(rendered.strip())
+                                    return
+
+                        threading.Thread(
+                            target=_steer,
+                            name="codex-steer",
+                            daemon=True,
+                        ).start()
+
+                    limit_reached = False
+
+                    def _emit(text: str) -> None:
+                        with write_lock:
+                            chunks.append(text)
+                            out_f.write(text)
+                            out_f.flush()
+                        logger.info(text.strip())
+
+                    def _stream_current_turn() -> None:
+                        """Drain one turn, enforcing the action budget."""
+                        nonlocal limit_reached
+                        for event in turn.stream():
+                            _write_jsonl(raw_f, _message_to_json(event))
+                            if rendered := recorder.observe(event):
+                                _emit(rendered)
+                            if (
+                                limit_reached
+                                or str(_get(event, "method", "")) == "turn/completed"
+                                or recorder.finish_result is not None
+                                or recorder.budget_used < recorder.max_turns
+                            ):
+                                continue
+                            limit_reached = True
+                            state["turn_limit"] = True
+                            rendered = (
+                                f"\n[codex-planner] action budget reached "
+                                f"({recorder.budget_used}/{recorder.max_turns} "
+                                f"env-advancing tool calls, {recorder.turns} msgs); "
+                                f"interrupting\n"
+                            )
+                            _emit(rendered)
+                            _write_jsonl(
+                                raw_f,
+                                {"type": "turn_limit", "message": rendered.strip()},
+                            )
+                            with contextlib.suppress(Exception):
+                                turn.interrupt()
+
+                    # A Codex turn ends when the model stops emitting, which is
+                    # not the same as the episode being over. With a single turn,
+                    # a model that narrated its plan and stopped produced
+                    # turns=1, tool_calls=0, finish=None -- and derive_outcome()
+                    # labelled that "no_finish", a VALID measurement that exits 0.
+                    # So a run that never touched the robot was recorded as a
+                    # legitimate zero and never retried. It happened twice in the
+                    # 40-run local batch and had to be found and deleted by hand.
+                    # Nudge the model instead, until it calls finish, spends its
+                    # budget, or errors. `_solve_dashboard` and api_loop already
+                    # looped; the terminal codex path was the one that did not.
+                    max_continuations = int(
+                        os.environ.get("CODEX_MAX_CONTINUATIONS", "12")
+                    )
+                    continuations = 0
+                    try:
+                        while True:
+                            _stream_current_turn()
+                            if (
+                                recorder.finish_result is not None
+                                or limit_reached
+                                or recorder.error is not None
+                                or input_queue is not None  # interactive: user drives
+                                or continuations >= max_continuations
+                            ):
+                                break
+                            continuations += 1
+                            state["continuations"] = continuations
+                            _emit(
+                                f"\n[codex-planner] turn ended without finish "
+                                f"({recorder.budget_used}/{recorder.max_turns} budget "
+                                f"used); continuing "
+                                f"({continuations}/{max_continuations})\n"
+                            )
+                            turn = thread.turn(_CONTINUE_PROMPT, **self._turn_options)
+                            state["turn"] = turn
+                    finally:
+                        if stop_steer is not None:
+                            stop_steer.set()
+                            if input_queue is not None:
+                                input_queue.put(None)
+
+            state["text"] = "".join(chunks)
+            if recorder.final_response is not None:
+                last_message_path.write_text(recorder.final_response)
+        except Exception as e:
+            state["error"] = e
+
+    async def _solve_dashboard(
+        self,
+        *,
+        prompt: str,
+        initial_user_text: str,
+        toolkit: Toolkit,
+        max_turns: int,
+        interaction: DashboardInteractionPort,
+    ) -> PlannerResult:
+        """Run a controllable sequence of turns on one Codex thread."""
+        output_path, raw_stream_path, last_message_path = self._output_paths()
+        recorder = _Recorder(
+            max_turns=max_turns,
+            dashboard_events=self._dashboard_events,
+            action_tools=_action_tools(toolkit),
+        )
+        chunks: list[str] = []
+        error: str | None = None
+        started = time.time()
+
+        mcp_server = HttpMcpServer(toolkit, no_images=self._no_images)
+        mcp_url = mcp_server.start()
+        try:
+            with open(output_path, "w") as out_f, open(raw_stream_path, "w") as raw_f:
+
+                def emit_event(event: Any) -> None:
+                    _write_jsonl(raw_f, _message_to_json(event))
+                    rendered = recorder.observe(event)
+                    if rendered:
+                        chunks.append(rendered)
+                        out_f.write(rendered)
+                        out_f.flush()
+
+                def emit_user(text: str, *, initial: bool = False) -> None:
+                    display = (
+                        "[initial task instructions submitted]" if initial else text
+                    )
+                    rendered = f"\n[user] {display}\n"
+                    chunks.append(rendered)
+                    out_f.write(rendered)
+                    out_f.flush()
+                    self._dashboard_events.emit(
+                        TranscriptEvent(
+                            {"type": "initial_prompt"}
+                            if initial
+                            else {"type": "user", "text": text}
+                        )
+                    )
+
+                control = DashboardPlannerControl(
+                    interaction=interaction,
+                    cancel_active_and_wait=toolkit.cancel_active_and_wait,
+                    emit_user=emit_user,
+                    emit_initial_user=lambda: emit_user(
+                        initial_user_text, initial=True
+                    ),
+                )
+                session = _CodexDashboardSession(
+                    config=self._build_config(mcp_url),
+                    options=self._turn_options,
+                    recorder=recorder,
+                    emit_event=emit_event,
+                    control=control,
+                )
+                try:
+                    await asyncio.wait_for(session.run(prompt), timeout=self._timeout_s)
+                except asyncio.TimeoutError:
+                    error = f"Codex SDK timed out after {self._timeout_s}s"
+                    control.end()
+                    _write_jsonl(raw_f, {"type": "timeout", "message": error})
+                except Exception as exc:
+                    error = f"{type(exc).__name__}: {exc}"
+                    control.end()
+                    _write_jsonl(raw_f, {"type": "error", "message": error})
+                finally:
+                    try:
+                        await control.cancel_active_toolkit()
+                    except Exception as exc:
+                        cleanup_error = (
+                            "Codex toolkit cancellation failed: "
+                            f"{type(exc).__name__}: {exc}"
+                        )
+                        logger.warning(cleanup_error)
+                        error = error or cleanup_error
+                    await session.close()
+        finally:
+            mcp_server.stop()
+
+        if recorder.final_response is not None:
+            last_message_path.write_text(recorder.final_response)
+        text = "".join(chunks)
+        return PlannerResult(
+            finish_result=recorder.finish_result,
+            messages=[{"role": "codex_sdk", "content": text}],
+            stats={
+                "backend": "codex_sdk",
+                "elapsed_s": round(time.time() - started, 1),
+                "output_chars": len(text),
+                "output_path": str(output_path),
+                "raw_stream_path": str(raw_stream_path),
+                "last_message_path": str(last_message_path),
+                "last_message_chars": len(recorder.final_response or ""),
+                **recorder.stats(),
+            },
+            error=error or session.error or recorder.error,
+        )
+
+    # -- config builder ----------------------------------------------------
+
+    def _build_config(self, mcp_url: str) -> Any:
+        env = {**os.environ}
+        if self._api_key:
+            env[PROVIDER_ENV_KEY] = self._api_key
+        kwargs: dict[str, Any] = {
+            "config_overrides": tuple(
+                _codex_mcp_config_overrides(
+                    mcp_url=mcp_url,
+                    base_url=self._base_url,
+                    # A single tool call may legitimately consume most of the
+                    # planner budget, so cap it at the budget rather than below.
+                    tool_timeout_s=self._timeout_s,
+                )
+            ),
+            "cwd": self._repo_root,
+            "env": env,
+            # Disable experimental API features (namespace tools,
+            # web_search, image_generation).  This forces the binary to
+            # convert namespace MCP tools to function tools internally
+            # while preserving its own name→namespace mapping so that
+            # ``function_call`` responses can be routed through MCP.
+            "experimental_api": False,
+        }
+        if codex_bin := os.environ.get("CODEX_BIN"):
+            kwargs["codex_bin"] = codex_bin
+        return openai_codex.CodexConfig(**kwargs)
+
+
+class _CodexDashboardSession:
+    """Own one Codex thread and its current interruptible turn."""
+
+    def __init__(
+        self,
+        *,
+        config: Any,
+        options: dict[str, Any],
+        recorder: "_Recorder",
+        emit_event,
+        control: DashboardPlannerControl,
+    ) -> None:
+        self._config = config
+        self._options = options
+        self._recorder = recorder
+        self._emit_event = emit_event
+        self._control = control
+        self._codex: Any | None = None
+        self._thread: Any | None = None
+        self._turn: Any | None = None
+        self._turn_done: asyncio.Event | None = None
+        self._turn_task: asyncio.Task[Any] | None = None
+        self._closing = False
+        self.error: str | None = None
+
+    async def run(self, prompt: str) -> None:
+        self._codex = openai_codex.AsyncCodex(self._config)
+        self._thread = await self._codex.thread_start(**self._options)
+        await self.submit(prompt)
+        await self._control.start()
+        await self._control.run(self)
+
+    async def submit(self, text: str) -> int:
+        if self._closing or self._thread is None:
+            raise RuntimeError("Codex conversation is closed")
+        if self._turn is not None:
+            await self._turn.steer(text)
+            return 0
+        self._turn = await self._thread.turn(text, **self._options)
+        self._turn_done = asyncio.Event()
+        self._turn_task = asyncio.create_task(
+            self._consume_turn(self._turn, self._turn_done)
+        )
+        return 1
+
+    async def interrupt(self) -> int:
+        turn = self._turn
+        done = self._turn_done
+        if turn is None or done is None:
+            return 0
+        await turn.interrupt()
+        try:
+            await asyncio.wait_for(done.wait(), timeout=15)
+        except asyncio.TimeoutError:
+            if self._turn_task is not None:
+                self._turn_task.cancel()
+                with contextlib.suppress(asyncio.CancelledError):
+                    await self._turn_task
+            self._turn = None
+            self._turn_done = None
+            self._turn_task = None
+            return 1
+        # ``_consume_turn`` reports the matching completed turn boundary.
+        return 0
+
+    async def close(self) -> None:
+        if self._closing:
+            return
+        self._closing = True
+        turn = self._turn
+        done = self._turn_done
+        if turn is not None and done is not None:
+            with contextlib.suppress(Exception):
+                await turn.interrupt()
+            try:
+                await asyncio.wait_for(done.wait(), timeout=15)
+            except asyncio.TimeoutError:
+                if self._turn_task is not None:
+                    self._turn_task.cancel()
+        if self._turn_task is not None:
+            with contextlib.suppress(asyncio.CancelledError, Exception):
+                await self._turn_task
+        if self._codex is not None:
+            with contextlib.suppress(Exception):
+                await self._codex.close()
+
+    async def _consume_turn(self, turn: Any, done: asyncio.Event) -> None:
+        limit_reached = False
+        try:
+            async for event in turn.stream():
+                self._emit_event(event)
+                method = str(_get(event, "method", ""))
+                payload = _get(event, "payload")
+
+                if (
+                    method == "item/completed"
+                    and _is_tool_item(_get(payload, "item"))
+                    and self._recorder.finish_result is None
+                    and self._recorder.budget_used < self._recorder.max_turns
+                ):
+                    await self._control.tool_completed(self)
+
+                if (
+                    method != "turn/completed"
+                    and not limit_reached
+                    and self._recorder.finish_result is None
+                    and self._recorder.budget_used >= self._recorder.max_turns
+                ):
+                    limit_reached = True
+                    await turn.interrupt()
+
+                if method != "turn/completed":
+                    continue
+                status = _status(_get(payload, "turn"))
+                self._turn = None
+                self._turn_done = None
+                done.set()
+                if self._closing:
+                    return
+                if status == "failed":
+                    self.error = self._recorder.error or "Codex turn failed"
+                if (
+                    self.error is not None
+                    or self._recorder.finish_result is not None
+                    or self._recorder.budget_used >= self._recorder.max_turns
+                ):
+                    self._control.end()
+                else:
+                    await self._control.complete(self)
+                return
+            raise RuntimeError("Codex turn stream ended without turn/completed")
+        except Exception as exc:
+            self._turn = None
+            self._turn_done = None
+            done.set()
+            self.error = f"{type(exc).__name__}: {exc}"
+            if not self._closing:
+                self._control.end()
+
+
+# ---------------------------------------------------------------------------
+# Observation layer
+# ---------------------------------------------------------------------------
+
+
+@dataclass
+class _Recorder:
+    """Pure adapter: consume Codex SDK events, emit text + accumulate stats."""
+
+    max_turns: int
+    dashboard_events: DashboardEventSink
+    #: Tools that advance the environment. ``max_turns`` is spent on these, so
+    #: perception and file reads are free -- looking before leaping must not cost
+    #: the agent its action budget. Empty means "every tool counts", which is the
+    #: safe fallback when the toolkit could not be introspected.
+    action_tools: frozenset[str] = frozenset()
+    turns: int = 0
+    tool_calls: int = 0
+    action_calls: int = 0
+    transient_errors: int = 0
+    last_transient_error: str | None = None
+    usage: dict[str, int] = field(
+        default_factory=lambda: {
+            "total_input_tokens": 0,
+            "total_cached_input_tokens": 0,
+            "total_output_tokens": 0,
+            "total_reasoning_output_tokens": 0,
+        }
+    )
+    final_response: str | None = None
+    finish_result: dict[str, Any] | None = None
+    error: str | None = None
+
+    @property
+    def budget_used(self) -> int:
+        """Units of ``max_turns`` consumed so far.
+
+        Counted in environment-advancing tool calls, not in assistant messages.
+        Messages were the old basis and they over-count badly: with a
+        misconfigured MCP tool timeout the planner spent roughly every other turn
+        narrating "the policy is still running, I'm waiting", so ~14% of the
+        budget bought no actions at all (measured: 4577 tool calls over 5310
+        messages). Counting actions also makes the budget mean the same thing
+        across planners and prompt styles.
+        """
+        return self.action_calls if self.action_tools else self.tool_calls
+
+    def stats(self) -> dict[str, int]:
+        return {
+            "turns_used": self.turns,
+            "tool_calls": self.tool_calls,
+            "action_calls": self.action_calls,
+            "budget_used": self.budget_used,
+            "budget_limit": self.max_turns,
+            "transient_errors": self.transient_errors,
+            **self.usage,
+        }
+
+    def observe(self, event: Any) -> str:
+        method = str(_get(event, "method", ""))
+        payload = _get(event, "payload")
+
+        if method in {"thread/started", "turn/started"}:
+            return f"[codex-system] {method}\n"
+        if method == "item/completed":
+            return self._render_item(_get(payload, "item"))
+        if method == "thread/tokenUsage/updated":
+            self._set_usage(_get(payload, "token_usage"))
+            return ""
+        if method == "turn/completed":
+            return self._render_turn_completed(_get(payload, "turn"))
+        if "requestApproval" in method:
+            return f"[codex-approval] {method}\n"
+        if method in {"error", "fatal"}:
+            rendered = _short_json(_jsonable(payload), limit=500)
+            # A retried stream disconnect is NOT how the run ended. The codex
+            # binary reconnects (stream_max_retries=10) and carries on, but this
+            # handler used to write every such event into `self.error`, which
+            # becomes PlannerResult.error and then the run's terminal error. In
+            # the custom20_cluster_repro sweep 7 runs reported an `[agent] error:`
+            # of this kind despite completing normally -- one of them was a
+            # SUCCESS. With derive_outcome()'s `if agent_error: return "error"`
+            # that would now mislabel a good run as a failed one.
+            if _will_retry(payload):
+                self.transient_errors += 1
+                self.last_transient_error = rendered
+                return f"[codex-error-transient] {rendered}\n"
+            self.error = rendered
+            return f"[codex-error] {self.error}\n"
+        return ""
+
+    # -- per-item handlers -------------------------------------------------
+
+    def _render_item(self, item: Any) -> str:
+        item = _unwrap(item)
+        item_type = str(_get(item, "type", ""))
+
+        if item_type == "userMessage":
+            text = _extract_text(_get(item, "content"))
+            return f"\n[codex][user] {text}\n" if text else ""
+
+        if item_type in {"hookPrompt", "plan"}:
+            return ""
+
+        if item_type == "agentMessage":
+            text = str(_get(item, "text", "")).strip()
+            if not text:
+                return ""
+            self.final_response = text
+            self.turns += 1
+            self.dashboard_events.emit(TranscriptEvent({"type": "text", "text": text}))
+            return (
+                f"\n[agent] === msg {self.turns} "
+                f"| budget {self.budget_used}/{self.max_turns} ===\n"
+                f"[codex] {text}\n"
+            )
+
+        if item_type == "reasoning":
+            text = _extract_text(_get(item, "summary") or _get(item, "content"))
+            if text:
+                self.dashboard_events.emit(
+                    TranscriptEvent({"type": "thinking", "text": text})
+                )
+            return f"[codex-reasoning] {text}\n" if text else ""
+
+        if _is_tool_item(item):
+            self.tool_calls += 1
+            if item_type in {"mcpToolCall", "dynamicToolCall"}:
+                name = strip_mcp_prefix(str(_get(item, "tool", item_type)))
+                self._maybe_capture_finish(name, item)
+            elif item_type == "commandExecution":
+                name = str(_get(item, "command", item_type))
+            else:
+                name = "fileChange"
+            if name in self.action_tools:
+                self.action_calls += 1
+            payload = _summarise_item(item)
+            data = _jsonable(item)
+            args = data.get("arguments", {}) if isinstance(data, dict) else {}
+            self.dashboard_events.emit(
+                TranscriptEvent({"type": "tool_call", "tool": name, "args": args})
+            )
+            self.dashboard_events.emit(
+                TranscriptEvent(
+                    {"type": "tool_result", "tool": name, "result": payload}
+                )
+            )
+            return f"[tool<-] {name}: {json.dumps(payload, ensure_ascii=False)}\n"
+
+        return ""
+
+    def _render_turn_completed(self, turn: Any) -> str:
+        status = str(_get(_get(turn, "status"), "value", _get(turn, "status", "")))
+        duration_ms = _get(turn, "duration_ms")
+        if error := _get(turn, "error"):
+            self.error = str(_get(error, "message", str(error)))
+
+        parts = ["[codex-result]", status]
+        if duration_ms is not None:
+            parts.append(f"duration={float(duration_ms) / 1000:.1f}s")
+        usage_line = (
+            f"\n[usage] in={self.usage['total_input_tokens']} "
+            f"cached={self.usage['total_cached_input_tokens']} "
+            f"out={self.usage['total_output_tokens']} "
+            f"reasoning={self.usage['total_reasoning_output_tokens']} "
+            f"tool_calls={self.tool_calls}"
+        )
+        return " ".join(p for p in parts if p) + usage_line + "\n"
+
+    # -- helpers -----------------------------------------------------------
+
+    def _set_usage(self, usage: Any) -> None:
+        if usage is None:
+            return
+        total = _get(usage, "total", usage)
+        self.usage = {
+            "total_input_tokens": _int_attr(total, "input_tokens"),
+            "total_cached_input_tokens": _int_attr(total, "cached_input_tokens"),
+            "total_output_tokens": _int_attr(total, "output_tokens"),
+            "total_reasoning_output_tokens": _int_attr(
+                total, "reasoning_output_tokens"
+            ),
+        }
+        self.dashboard_events.emit(
+            UsageEvent(
+                inp=self.usage["total_input_tokens"],
+                out=self.usage["total_output_tokens"],
+                tool_calls=self.tool_calls,
+            )
+        )
+
+    def _maybe_capture_finish(self, name: str, item: Any) -> None:
+        if self.finish_result is not None:
+            return
+        if name.lower() != "finish":
+            return
+        status = _status(item)
+        if status and status != "completed":
+            return
+        if _get(item, "error") not in (None, ""):
+            return
+        data = _jsonable(item)
+        args = data.get("arguments") if isinstance(data, dict) else None
+        if isinstance(args, str):
+            try:
+                args = json.loads(args)
+            except Exception:
+                args = None
+        if isinstance(args, dict):
+            self.finish_result = {"_finish": True, **args}
+
+
+# ---------------------------------------------------------------------------
+# Codex config overrides
+# ---------------------------------------------------------------------------
+
+
+def _codex_mcp_config_overrides(
+    *,
+    mcp_url: str,
+    base_url: str | None,
+    tool_timeout_s: int,
+) -> list[str]:
+    config: list[tuple[str, Any]] = [
+        ("mcp_servers.rpent.url", mcp_url),
+        # The rldx_* tools are SYNCHRONOUS and slow: up to 70 inference chunks x
+        # 5 env steps, i.e. many minutes per call, and settle_patience=999
+        # effectively disables early stopping so they usually run to the cap.
+        # Codex's default per-tool MCP timeout is on the order of a minute, and
+        # the transport is a single JSON POST with no SSE keepalive, so the call
+        # looked dead. The tool was NOT cancelled on timeout, so every retry hit
+        # "another tool operation is still active" -- which is exactly why
+        # transcripts show the planner narrating "the policy is still running,
+        # I'm waiting" on roughly every other turn, burning ~14% of the turn
+        # budget on no-ops. Give the tool the whole planner budget.
+        ("mcp_servers.rpent.tool_timeout_sec", tool_timeout_s),
+        ("mcp_servers.rpent.startup_timeout_sec",
+         int(os.environ.get("CODEX_MCP_STARTUP_TIMEOUT_S", "120"))),
+    ]
+    if base_url:
+        normalized = base_url.rstrip("/")
+        if not normalized.endswith("/v1"):
+            normalized = normalized + "/v1"
+        config.extend(
+            [
+                ("model_provider", PROVIDER_ID),
+                (f"model_providers.{PROVIDER_ID}.name", PROVIDER_ID),
+                (f"model_providers.{PROVIDER_ID}.base_url", normalized),
+                (f"model_providers.{PROVIDER_ID}.wire_api", "responses"),
+                (f"model_providers.{PROVIDER_ID}.env_key", PROVIDER_ENV_KEY),
+                # Transient proxy/network hiccups surface as "stream
+                # disconnected before completion"; let the codex binary retry
+                # instead of aborting the whole episode.
+                (f"model_providers.{PROVIDER_ID}.request_max_retries",
+                 int(os.environ.get("CODEX_REQUEST_MAX_RETRIES", "4"))),
+                (f"model_providers.{PROVIDER_ID}.stream_max_retries",
+                 int(os.environ.get("CODEX_STREAM_MAX_RETRIES", "10"))),
+                (f"model_providers.{PROVIDER_ID}.stream_idle_timeout_ms",
+                 int(os.environ.get("CODEX_STREAM_IDLE_TIMEOUT_MS", "300000"))),
+            ]
+        )
+    return [f"{key}={json.dumps(value)}" for key, value in config]
+
+
+# ---------------------------------------------------------------------------
+# SDK utilities
+# ---------------------------------------------------------------------------
+
+
+def _action_tools(toolkit: Toolkit) -> frozenset[str]:
+    """Names of the toolkit's env-advancing tools, or empty if unavailable."""
+    try:
+        return toolkit.action_tool_names()
+    except Exception:
+        return frozenset()
+
+
+def _will_retry(payload: Any) -> bool:
+    """Whether the codex binary said it will retry this error itself.
+
+    Shape seen on the wire:
+      {"error": {..., "codex_error_info": {"response_stream_disconnected": {}},
+                 "message": "Reconnecting... 1/10"}, "will_retry": true}
+    The flag sits either at the top level or inside the nested error object
+    depending on the event, so check both.
+    """
+    data = _jsonable(payload)
+    if not isinstance(data, dict):
+        return False
+    if bool(data.get("will_retry")):
+        return True
+    inner = data.get("error")
+    return isinstance(inner, dict) and bool(inner.get("will_retry"))
+
+
+def _interrupt(state: dict[str, Any]) -> None:
+    if (turn := state.get("turn")) is not None:
+        try:
+            turn.interrupt()
+        except Exception:
+            pass
+    if (codex := state.get("codex")) is not None:
+        try:
+            codex.close()
+        except Exception:
+            pass
+
+
+def _write_jsonl(file_obj, value: dict[str, Any]) -> None:
+    file_obj.write(json.dumps(value, ensure_ascii=False, default=str) + "\n")
+    file_obj.flush()
+
+
+def _message_to_json(message: Any) -> dict[str, Any]:
+    return {
+        "method": _get(message, "method", ""),
+        "payload": _jsonable(_get(message, "payload")),
+    }
+
+
+def _jsonable(value: Any) -> Any:
+    value = _unwrap(value)
+    if hasattr(value, "model_dump"):
+        return value.model_dump(mode="json", exclude_none=True)
+    if isinstance(value, dict):
+        return {str(k): _jsonable(v) for k, v in value.items()}
+    if isinstance(value, list | tuple):
+        return [_jsonable(v) for v in value]
+    if isinstance(value, bytes):
+        return {"type": "bytes", "size": len(value)}
+    return value
+
+
+def _unwrap(value: Any) -> Any:
+    return getattr(value, "root", value)
+
+
+def _get(value: Any, key: str, default: Any = None) -> Any:
+    if isinstance(value, dict):
+        return value.get(key, default)
+    return getattr(value, key, default)
+
+
+def _is_tool_item(item: Any) -> bool:
+    return str(_get(_unwrap(item), "type", "")) in {
+        "mcpToolCall",
+        "dynamicToolCall",
+        "commandExecution",
+        "fileChange",
+    }
+
+
+def _status(item: Any) -> str:
+    value = _get(item, "status", "")
+    return str(getattr(value, "value", value))
+
+
+def _summarise_item(item: Any) -> dict[str, Any]:
+    data = _jsonable(item)
+    if not isinstance(data, dict):
+        return {"size": _payload_size(data)}
+
+    summary: dict[str, Any] = {}
+    for key in ("path", "file_path", "filename", "status", "state", "exit_code"):
+        value = data.get(key)
+        if value not in (None, ""):
+            summary[key] = value
+    if command := (data.get("command") or data.get("cmd")):
+        command_text = str(command)
+        if len(command_text) > 200:
+            command_text = command_text[:200] + f"...(+{len(command_text) - 200})"
+        summary["command"] = command_text
+    for key in ("content", "text", "output", "stdout", "stderr", "result"):
+        if key in data and data[key] not in (None, ""):
+            summary[f"{key}_size"] = _payload_size(data[key])
+
+    if not summary:
+        summary["keys"] = sorted(
+            key for key in data if key not in {"content", "text", "output"}
+        )
+    return summary
+
+
+def _extract_text(value: Any) -> str:
+    value = _unwrap(value)
+    if isinstance(value, str):
+        text = value.strip()
+        if "data:image" in text or (
+            "base64" in text and ("image" in text or "iVBOR" in text)
+        ):
+            return "<image omitted>"
+        return text
+    if isinstance(value, list):
+        parts = [_extract_text(item) for item in value]
+        return "\n".join(part for part in parts if part)
+    return ""
+
+
+def _payload_size(value: Any) -> int:
+    return len(str(value or ""))
+
+
+def _short_json(value: Any, *, limit: int) -> str:
+    text = json.dumps(value, ensure_ascii=False, default=str)
+    if len(text) <= limit:
+        return text
+    return text[:limit] + f"...(+{len(text) - limit})"
+
+
+def _int_attr(value: Any, key: str) -> int:
+    return int(_get(value, key, 0) or 0)

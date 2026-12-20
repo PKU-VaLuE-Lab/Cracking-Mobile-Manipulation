@@ -1,0 +1,134 @@
+{
+  "schema_version": 1,
+  "task_name": "WashFruitColander",
+  "task_goal": "Put the colander in the sink, put the mango, apple in the colander, and turn on the sink faucet and pour water over the colander.",
+  "source_episode_index": 5,
+  "num_demo_frames": 1189,
+  "subtask_plan": [
+    {
+      "instruction": "pick up the colander from the counter",
+      "stage": "pick",
+      "start_frame": 0,
+      "end_frame": 111,
+      "num_frames": 112,
+      "index": 1
+    },
+    {
+      "instruction": "place the colander in the sink",
+      "stage": "place",
+      "start_frame": 112,
+      "end_frame": 266,
+      "num_frames": 155,
+      "index": 2
+    },
+    {
+      "instruction": "pick up the mango from the counter",
+      "stage": "pick",
+      "start_frame": 267,
+      "end_frame": 457,
+      "num_frames": 191,
+      "index": 3
+    },
+    {
+      "instruction": "place the mango in the colander",
+      "stage": "place",
+      "start_frame": 458,
+      "end_frame": 600,
+      "num_frames": 143,
+      "index": 4
+    },
+    {
+      "instruction": "pick up the apple from the counter",
+      "stage": "pick",
+      "start_frame": 601,
+      "end_frame": 746,
+      "num_frames": 146,
+      "index": 5
+    },
+    {
+      "instruction": "place the apple in the colander",
+      "stage": "place",
+      "start_frame": 747,
+      "end_frame": 887,
+      "num_frames": 141,
+      "index": 6
+    },
+    {
+      "instruction": "turn on the sink faucet",
+      "stage": "execute",
+      "start_frame": 888,
+      "end_frame": 1172,
+      "num_frames": 285,
+      "index": 7
+    }
+  ],
+  "completion_criteria": [
+    "Overall task goal is visually satisfied: Put the colander in the sink, put the mango, apple in the colander, and turn on the sink faucet and pour water over the colander.",
+    "Subtask 1 completed visually: pick up the colander from the counter.",
+    "Subtask 2 completed visually: place the colander in the sink.",
+    "Subtask 3 completed visually: pick up the mango from the counter.",
+    "Subtask 4 completed visually: place the mango in the colander.",
+    "Subtask 5 completed visually: pick up the apple from the counter.",
+    "Subtask 6 completed visually: place the apple in the colander.",
+    "Subtask 7 completed visually: turn on the sink faucet.",
+    "No required target object has been dropped on the floor or left misplaced."
+  ],
+  "keyframes": [
+    {
+      "subtask_index": 1,
+      "instruction": "pick up the colander from the counter",
+      "start_frame": 0,
+      "mid_frame": 55,
+      "end_frame": 111,
+      "grid_image": "seg_01.jpg"
+    },
+    {
+      "subtask_index": 2,
+      "instruction": "place the colander in the sink",
+      "start_frame": 112,
+      "mid_frame": 189,
+      "end_frame": 266,
+      "grid_image": "seg_02.jpg"
+    },
+    {
+      "subtask_index": 3,
+      "instruction": "pick up the mango from the counter",
+      "start_frame": 267,
+      "mid_frame": 362,
+      "end_frame": 457,
+      "grid_image": "seg_03.jpg"
+    },
+    {
+      "subtask_index": 4,
+      "instruction": "place the mango in the colander",
+      "start_frame": 458,
+      "mid_frame": 529,
+      "end_frame": 600,
+      "grid_image": "seg_04.jpg"
+    },
+    {
+      "subtask_index": 5,
+      "instruction": "pick up the apple from the counter",
+      "start_frame": 601,
+      "mid_frame": 673,
+      "end_frame": 746,
+      "grid_image": "seg_05.jpg"
+    },
+    {
+      "subtask_index": 6,
+      "instruction": "place the apple in the colander",
+      "start_frame": 747,
+      "mid_frame": 817,
+      "end_frame": 887,
+      "grid_image": "seg_06.jpg"
+    },
+    {
+      "subtask_index": 7,
+      "instruction": "turn on the sink faucet",
+      "start_frame": 888,
+      "mid_frame": 1030,
+      "end_frame": 1172,
+      "grid_image": "seg_07.jpg"
+    }
+  ]
+}

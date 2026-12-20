@@ -1,0 +1,85 @@
+[build-system]
+requires = ["setuptools", "wheel"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "cracking-mm-agent"
+version = "0.1.0"
+authors = [{ name = "PKU-VaLuE-Lab Contributors" }]
+description = "Failure-guided agentic mobile manipulation system for Cracking Mobile Manipulation"
+readme = {file = "README.md", content-type = "text/markdown"}
+requires-python = ">=3.10,<3.13"
+license = {file = "LICENSE"}
+keywords = [
+    "mobile-manipulation",
+    "embodied-ai",
+    "vision-language-action",
+    "agentic-robotics",
+]
+classifiers = [
+    "Development Status :: 4 - Beta",
+    "Environment :: GPU :: NVIDIA CUDA :: 12 :: 12.4",
+    "Intended Audience :: Science/Research",
+    "License :: OSI Approved :: Apache Software License",
+    "Programming Language :: Python :: 3",
+]
+
+dependencies = [
+    "pydantic-ai-slim[anthropic,openai,google]>=0.1.0",
+    "pydantic>=2",
+    "fastapi>=0.110",
+    "uvicorn>=0.27",
+    "httpx>=0.27",
+    "prompt-toolkit>=3.0.48",
+    "numpy>=1.24",
+    "pillow>=10.0",
+    "imageio>=2.31",
+    "imageio-ffmpeg>=0.5",
+    "huggingface-hub>=0.24",
+    "scipy>=1.11",
+]
+
+[project.scripts]
+rpent = "rpent.cli.main:main"
+cmm-agent = "rpent.cli.main:main"
+
+[project.urls]
+Homepage = "https://github.com/PKU-VaLuE-Lab/Cracking-Mobile-Manipulation"
+Repository = "https://github.com/PKU-VaLuE-Lab/Cracking-Mobile-Manipulation"
+"Bug Report" = "https://github.com/PKU-VaLuE-Lab/Cracking-Mobile-Manipulation/issues"
+
+[project.optional-dependencies]
+grounding = [
+    "torch>=2.4",
+    "torchvision>=0.19",
+    "transformers>=4.46",
+    "accelerate>=0.34",
+]
+memory = [
+    "vllm>=0.8",
+]
+cli-planners = [
+    "claude-agent-sdk>=0.1.60",
+    "openai-codex>=0.1.0b3",
+    "mcp>=1.0",
+]
+dataset = [
+    "pandas>=2.0",
+    "pyarrow>=14.0",
+]
+dev = [
+    "pytest>=8.0",
+    "pandas>=2.0",
+    "pyarrow>=14.0",
+]
+
+[tool.setuptools]
+include-package-data = true
+
+[tool.setuptools.packages.find]
+where = ["."]
+include = ["rpent*", "robots*"]
+exclude = ["tests*", "docs*", "runs*"]
+
+[tool.setuptools.package-data]
+"rpent.dashboard" = ["*.html", "static/*.css", "static/*.js"]

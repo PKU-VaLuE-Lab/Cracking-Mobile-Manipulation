@@ -1,0 +1,49 @@
+{
+  "schema_version": 1,
+  "task_name": "RinseSinkBasin",
+  "task_goal": "Turn on the sink and manuever the spout to wash all locations of the sink basin.",
+  "source_episode_index": 0,
+  "num_demo_frames": 606,
+  "subtask_plan": [
+    {
+      "instruction": "turn on the sink",
+      "stage": "execute",
+      "start_frame": 0,
+      "end_frame": 220,
+      "num_frames": 221,
+      "index": 1
+    },
+    {
+      "instruction": "move the spout to wash all locations of the sink basin",
+      "stage": "execute",
+      "start_frame": 221,
+      "end_frame": 604,
+      "num_frames": 384,
+      "index": 2
+    }
+  ],
+  "completion_criteria": [
+    "Overall task goal is visually satisfied: Turn on the sink and manuever the spout to wash all locations of the sink basin.",
+    "Subtask 1 completed visually: turn on the sink.",
+    "Subtask 2 completed visually: move the spout to wash all locations of the sink basin.",
+    "No required target object has been dropped on the floor or left misplaced."
+  ],
+  "keyframes": [
+    {
+      "subtask_index": 1,
+      "instruction": "turn on the sink",
+      "start_frame": 0,
+      "mid_frame": 110,
+      "end_frame": 220,
+      "grid_image": "seg_01.jpg"
+    },
+    {
+      "subtask_index": 2,
+      "instruction": "move the spout to wash all locations of the sink basin",
+      "start_frame": 221,
+      "mid_frame": 412,
+      "end_frame": 604,
+      "grid_image": "seg_02.jpg"
+    }
+  ]
+}

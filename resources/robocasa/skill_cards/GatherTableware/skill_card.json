@@ -1,0 +1,81 @@
+{
+  "schema_version": 1,
+  "task_name": "GatherTableware",
+  "task_goal": "Gather all objects into one cabinet and sort the glasses and bowls to opposite sides.",
+  "source_episode_index": 2,
+  "num_demo_frames": 542,
+  "subtask_plan": [
+    {
+      "instruction": "navigate to the other open cabinet holding the lone mug",
+      "stage": "navigate",
+      "start_frame": 0,
+      "end_frame": 66,
+      "num_frames": 67,
+      "index": 1
+    },
+    {
+      "instruction": "pick up the mug from the cabinet",
+      "stage": "pick",
+      "start_frame": 67,
+      "end_frame": 232,
+      "num_frames": 166,
+      "index": 2
+    },
+    {
+      "instruction": "navigate back to the other cabinet where the other mugs are",
+      "stage": "navigate",
+      "start_frame": 233,
+      "end_frame": 345,
+      "num_frames": 113,
+      "index": 3
+    },
+    {
+      "instruction": "place the mug in the cabinet with the other mugs",
+      "stage": "place",
+      "start_frame": 346,
+      "end_frame": 515,
+      "num_frames": 170,
+      "index": 4
+    }
+  ],
+  "completion_criteria": [
+    "Overall task goal is visually satisfied: Gather all objects into one cabinet and sort the glasses and bowls to opposite sides.",
+    "Subtask 2 completed visually: pick up the mug from the cabinet.",
+    "Subtask 4 completed visually: place the mug in the cabinet with the other mugs.",
+    "No required target object has been dropped on the floor or left misplaced."
+  ],
+  "keyframes": [
+    {
+      "subtask_index": 1,
+      "instruction": "navigate to the other open cabinet holding the lone mug",
+      "start_frame": 0,
+      "mid_frame": 33,
+      "end_frame": 66,
+      "grid_image": "seg_01.jpg"
+    },
+    {
+      "subtask_index": 2,
+      "instruction": "pick up the mug from the cabinet",
+      "start_frame": 67,
+      "mid_frame": 149,
+      "end_frame": 232,
+      "grid_image": "seg_02.jpg"
+    },
+    {
+      "subtask_index": 3,
+      "instruction": "navigate back to the other cabinet where the other mugs are",
+      "start_frame": 233,
+      "mid_frame": 289,
+      "end_frame": 345,
+      "grid_image": "seg_03.jpg"
+    },
+    {
+      "subtask_index": 4,
+      "instruction": "place the mug in the cabinet with the other mugs",
+      "start_frame": 346,
+      "mid_frame": 430,
+      "end_frame": 515,
+      "grid_image": "seg_04.jpg"
+    }
+  ]
+}

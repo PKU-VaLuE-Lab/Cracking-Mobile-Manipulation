@@ -1,0 +1,133 @@
+{
+  "schema_version": 1,
+  "task_name": "StoreLeftoversInBowl",
+  "task_goal": "Pick the chicken drumstick and eggplant from their plates and place them in the bowl. Then put the bowl in the fridge.",
+  "source_episode_index": 0,
+  "num_demo_frames": 838,
+  "subtask_plan": [
+    {
+      "instruction": "pick up the eggplant from the plate",
+      "stage": "pick",
+      "start_frame": 0,
+      "end_frame": 68,
+      "num_frames": 69,
+      "index": 1
+    },
+    {
+      "instruction": "place the eggplant in the bowl",
+      "stage": "place",
+      "start_frame": 69,
+      "end_frame": 119,
+      "num_frames": 51,
+      "index": 2
+    },
+    {
+      "instruction": "pick up the chicken drumstick from the other plate",
+      "stage": "pick",
+      "start_frame": 120,
+      "end_frame": 297,
+      "num_frames": 178,
+      "index": 3
+    },
+    {
+      "instruction": "place the chicken drumstick in the bowl",
+      "stage": "place",
+      "start_frame": 298,
+      "end_frame": 400,
+      "num_frames": 103,
+      "index": 4
+    },
+    {
+      "instruction": "pick up the bowl",
+      "stage": "pick",
+      "start_frame": 401,
+      "end_frame": 500,
+      "num_frames": 100,
+      "index": 5
+    },
+    {
+      "instruction": "navigate to the fridge",
+      "stage": "navigate",
+      "start_frame": 501,
+      "end_frame": 720,
+      "num_frames": 220,
+      "index": 6
+    },
+    {
+      "instruction": "place the bowl in the fridge",
+      "stage": "place",
+      "start_frame": 721,
+      "end_frame": 811,
+      "num_frames": 91,
+      "index": 7
+    }
+  ],
+  "completion_criteria": [
+    "Overall task goal is visually satisfied: Pick the chicken drumstick and eggplant from their plates and place them in the bowl. Then put the bowl in the fridge.",
+    "Subtask 1 completed visually: pick up the eggplant from the plate.",
+    "Subtask 2 completed visually: place the eggplant in the bowl.",
+    "Subtask 3 completed visually: pick up the chicken drumstick from the other plate.",
+    "Subtask 4 completed visually: place the chicken drumstick in the bowl.",
+    "Subtask 5 completed visually: pick up the bowl.",
+    "Subtask 7 completed visually: place the bowl in the fridge.",
+    "No required target object has been dropped on the floor or left misplaced."
+  ],
+  "keyframes": [
+    {
+      "subtask_index": 1,
+      "instruction": "pick up the eggplant from the plate",
+      "start_frame": 0,
+      "mid_frame": 34,
+      "end_frame": 68,
+      "grid_image": "seg_01.jpg"
+    },
+    {
+      "subtask_index": 2,
+      "instruction": "place the eggplant in the bowl",
+      "start_frame": 69,
+      "mid_frame": 94,
+      "end_frame": 119,
+      "grid_image": "seg_02.jpg"
+    },
+    {
+      "subtask_index": 3,
+      "instruction": "pick up the chicken drumstick from the other plate",
+      "start_frame": 120,
+      "mid_frame": 208,
+      "end_frame": 297,
+      "grid_image": "seg_03.jpg"
+    },
+    {
+      "subtask_index": 4,
+      "instruction": "place the chicken drumstick in the bowl",
+      "start_frame": 298,
+      "mid_frame": 349,
+      "end_frame": 400,
+      "grid_image": "seg_04.jpg"
+    },
+    {
+      "subtask_index": 5,
+      "instruction": "pick up the bowl",
+      "start_frame": 401,
+      "mid_frame": 450,
+      "end_frame": 500,
+      "grid_image": "seg_05.jpg"
+    },
+    {
+      "subtask_index": 6,
+      "instruction": "navigate to the fridge",
+      "start_frame": 501,
+      "mid_frame": 610,
+      "end_frame": 720,
+      "grid_image": "seg_06.jpg"
+    },
+    {
+      "subtask_index": 7,
+      "instruction": "place the bowl in the fridge",
+      "start_frame": 721,
+      "mid_frame": 766,
+      "end_frame": 811,
+      "grid_image": "seg_07.jpg"
+    }
+  ]
+}

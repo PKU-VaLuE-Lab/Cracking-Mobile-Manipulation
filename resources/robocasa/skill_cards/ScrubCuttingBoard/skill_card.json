@@ -1,0 +1,49 @@
+{
+  "schema_version": 1,
+  "task_name": "ScrubCuttingBoard",
+  "task_goal": "Pick up the sponge from the counter and clean the cutting board by briefly scrubbing or pressing down on the cutting board. Once finished, release the sponge.",
+  "source_episode_index": 0,
+  "num_demo_frames": 423,
+  "subtask_plan": [
+    {
+      "instruction": "pick up the sponge from the counter",
+      "stage": "pick",
+      "start_frame": 0,
+      "end_frame": 61,
+      "num_frames": 62,
+      "index": 1
+    },
+    {
+      "instruction": "scrub the cutting board",
+      "stage": "execute",
+      "start_frame": 62,
+      "end_frame": 395,
+      "num_frames": 334,
+      "index": 2
+    }
+  ],
+  "completion_criteria": [
+    "Overall task goal is visually satisfied: Pick up the sponge from the counter and clean the cutting board by briefly scrubbing or pressing down on the cutting board. Once finished, release the sponge.",
+    "Subtask 1 completed visually: pick up the sponge from the counter.",
+    "Subtask 2 completed visually: scrub the cutting board.",
+    "No required target object has been dropped on the floor or left misplaced."
+  ],
+  "keyframes": [
+    {
+      "subtask_index": 1,
+      "instruction": "pick up the sponge from the counter",
+      "start_frame": 0,
+      "mid_frame": 30,
+      "end_frame": 61,
+      "grid_image": "seg_01.jpg"
+    },
+    {
+      "subtask_index": 2,
+      "instruction": "scrub the cutting board",
+      "start_frame": 62,
+      "mid_frame": 228,
+      "end_frame": 395,
+      "grid_image": "seg_02.jpg"
+    }
+  ]
+}
