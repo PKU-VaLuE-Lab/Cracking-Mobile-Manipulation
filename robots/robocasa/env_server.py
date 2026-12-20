@@ -21,9 +21,11 @@ Strict Separation of Online Agent Observations vs. Offline Evaluation Scoring
 from __future__ import annotations
 
 import argparse
+import contextlib
 import os
 import queue
 import random
+import signal
 import socket
 import threading
 import traceback
@@ -33,6 +35,12 @@ import numpy as np
 
 from rpent.tools.env_facade_base import BaseEnvFacade
 from rpent.utils.daemon import watch_parent_death
+from rpent.utils.egl import (
+    downsample_model_textures,
+    egl_gpu_lock,
+    release_egl_context_current,
+    sanitize_model_shininess,
+)
 from rpent.utils.http_rpc import HttpRpcServer
 from rpent.utils.logging import get_logger
 from rpent.utils.socket_rpc import SocketRpcServer
@@ -46,6 +54,19 @@ DEFAULT_CAMS = [
 ]
 
 _OPENGL_TO_OPENCV = np.diag([1.0, -1.0, -1.0, 1.0])
+
+
+def _is_valid_rgb(rgb: np.ndarray) -> bool:
+    """Reject empty or sparse-noise corrupted EGL readbacks."""
+    if rgb.size == 0 or rgb.ndim != 3 or rgb.shape[-1] != 3:
+        return False
+    mx, mn = int(rgb.max()), int(rgb.min())
+    if mx <= 4 or mx == mn or float(rgb.mean()) <= 4.0:
+        return False
+    zero_px = np.all(rgb == 0, axis=-1)
+    if float(zero_px.mean()) > 0.92:
+        return False
+    return True
 
 
 def _split_kwargs(split: str | None) -> dict[str, Any]:
@@ -103,6 +124,8 @@ class RoboCasaEnvFacade(BaseEnvFacade):
         camera_w: int = 256,
         cameras: list[str] | None = None,
         use_camera_obs: bool = False,
+        shared_gl_ctx: Any = None,
+        owns_gl_ctx: bool = True,
     ) -> None:
         super().__init__()
         import robosuite
@@ -124,14 +147,20 @@ class RoboCasaEnvFacade(BaseEnvFacade):
         self._cam_fallback: dict[str, str] = {}
         self._cam_substitutions: dict[str, str] = {}
         # Single-GLContext native MuJoCo C++ offscreen renderer (owned strictly by MainThread)
-        self._gl_ctx: Any = None
-        self._gl_max_w: int = 0
-        self._gl_max_h: int = 0
+        self._gl_ctx: Any = shared_gl_ctx
+        self._owns_gl_ctx: bool = bool(owns_gl_ctx) and shared_gl_ctx is None
+        self._gl_max_w: int = 512 if shared_gl_ctx is not None else 0
+        self._gl_max_h: int = 512 if shared_gl_ctx is not None else 0
         self._mj_model_ref: Any = None
         self._mjv_scene: Any = None
         self._mjv_opt: Any = None
         self._mjr_ctx: Any = None
+        self._gl_tx_depth: int = 0
+        self._gl_needs_warmup: bool = True
+        self._closed: bool = False
 
+        random.seed(self.seed)
+        np.random.seed(self.seed)
         controller_config = load_composite_controller_config(
             controller=None, robot="PandaOmron"
         )
@@ -219,14 +248,15 @@ class RoboCasaEnvFacade(BaseEnvFacade):
         self._physics_steps = 0
         self._steps_to_success = None
         rs_env = os.environ.get("RPENT_RESET_SEED") or os.environ.get("ROBOCASA_RESET_SEED")
-        if rs_env:
-            sd = int(rs_env)
-            random.seed(sd)
-            np.random.seed(sd)
-            if hasattr(self.env, "seed"):
-                self.env.seed = sd
-            if hasattr(self.env, "rng"):
-                self.env.rng = np.random.default_rng(sd)
+        sd = int(rs_env) if rs_env else self.seed
+        random.seed(sd)
+        np.random.seed(sd)
+        if callable(getattr(self.env, "seed", None)):
+            self.env.seed(sd)
+        elif hasattr(self.env, "seed"):
+            self.env.seed = sd
+        if hasattr(self.env, "rng"):
+            self.env.rng = np.random.default_rng(sd)
         raw_obs = self.env.reset()
         # Calibrate floor z from the MuJoCo floor geom if present, else 0.0.
         self._z_floor = self._detect_floor_z()
@@ -304,7 +334,8 @@ class RoboCasaEnvFacade(BaseEnvFacade):
             return result
         h = int(render_h or self.camera_h)
         w = int(render_w or self.camera_w)
-        frames = {cam: self.render_raw(cam, h, w, False) for cam in render}
+        with self._gl_transaction():
+            frames = {cam: self.render_raw(cam, h, w, False) for cam in render}
         return (*result, frames)
 
     def step_batch_flat12(self, flat_actions: Any) -> dict[str, Any]:
@@ -377,6 +408,32 @@ class RoboCasaEnvFacade(BaseEnvFacade):
                 continue
         return cam
 
+    @contextlib.contextmanager
+    def _gl_transaction(self):
+        """Serialize GPU EGL access across processes and unbind on exit."""
+        if not self._owns_gl_ctx:
+            # Shared single-process multi-slot mode: process-level MainThread owns
+            # the GPU lock and keeps one GLContext bound across all slots.
+            yield
+            return
+        with egl_gpu_lock():
+            self._gl_tx_depth += 1
+            try:
+                yield
+            finally:
+                self._gl_tx_depth -= 1
+                if self._gl_tx_depth == 0 and self._gl_ctx is not None:
+                    try:
+                        import mujoco
+                        from mujoco.egl import egl_ext as EGL
+
+                        if EGL.eglGetCurrentContext():
+                            mujoco.mjr_finish()
+                    except Exception:
+                        pass
+                    release_egl_context_current(self._gl_ctx)
+                    self._gl_needs_warmup = True
+
     def _ensure_mj_renderer(self, h: int, w: int) -> None:
         """Lazily initialize a single MainThread MuJoCo C++ GLContext & MjrContext."""
         import mujoco
@@ -384,18 +441,27 @@ class RoboCasaEnvFacade(BaseEnvFacade):
         m = self.env.sim.model._model
         req_w = max(512, int(w), int(self.camera_w))
         req_h = max(512, int(h), int(self.camera_h))
+        need_resize = req_w > self._gl_max_w or req_h > self._gl_max_h
+        # Disable MSAA offscreen resolve (offsamples=0) to prevent corrupted/black
+        # frames across surfaceless EGL_NO_CONTEXT -> context rebinds on Hopper GPUs.
+        m.vis.quality.offsamples = 0
         m.vis.global_.offwidth = max(int(m.vis.global_.offwidth), req_w)
         m.vis.global_.offheight = max(int(m.vis.global_.offheight), req_h)
         if self._gl_ctx is None:
             self._gl_ctx = mujoco.GLContext(req_w, req_h)
             self._gl_max_w, self._gl_max_h = req_w, req_h
         self._gl_ctx.make_current()
-        if self._mj_model_ref is not m or self._mjr_ctx is None:
+        if self._mj_model_ref is not m or self._mjr_ctx is None or need_resize:
             if self._mjr_ctx is not None:
+                old_mjr = self._mjr_ctx
+                self._mjr_ctx = None
                 try:
-                    self._mjr_ctx.free()
+                    old_mjr.free()
                 except Exception:
                     pass
+            if max(req_w, req_h) <= 512:
+                downsample_model_textures(m, cap_2d=256, cap_cube=128)
+            sanitize_model_shininess(m)
             self._mjv_scene = mujoco.MjvScene(m, maxgeom=10000)
             self._mjv_opt = mujoco.MjvOption()
             mujoco.mjv_defaultOption(self._mjv_opt)
@@ -404,14 +470,17 @@ class RoboCasaEnvFacade(BaseEnvFacade):
                 self._mjv_opt.sitegroup[idx] = 0
             self._mjr_ctx = mujoco.MjrContext(m, mujoco.mjtFontScale.mjFONTSCALE_150.value)
             mujoco.mjr_setBuffer(mujoco.mjtFramebuffer.mjFB_OFFSCREEN.value, self._mjr_ctx)
+            self._gl_max_w = max(self._gl_max_w, req_w)
+            self._gl_max_h = max(self._gl_max_h, req_h)
             self._mj_model_ref = m
 
     def render_raw(self, cam: str, h: int, w: int, depth: bool) -> Any:
         """Render robosuite-native (bottom-up) RGB and optional metric depth (meters).
 
         Uses DeepMind's native C++ ``mujoco.GLContext`` + ``mjr_readPixels`` on
-        ``MainThread`` (creating at most one GLContext per process) and linearizes
-        depth with ``robosuite.utils.camera_utils.get_real_depth_map``.
+        ``MainThread`` (creating at most one GLContext per process), serialized
+        per physical GPU with explicit ``EGL_NO_CONTEXT`` unbind on exit, and
+        linearizes depth with ``robosuite.utils.camera_utils.get_real_depth_map``.
         """
         import time
         import mujoco
@@ -419,7 +488,6 @@ class RoboCasaEnvFacade(BaseEnvFacade):
 
         cam = self._resolve_cam(cam)
         h, w = int(h), int(w)
-        self._ensure_mj_renderer(h, w)
         m = self.env.sim.model._model
         d = self.env.sim.data._data
         cam_id = int(self.env.sim.model.camera_name2id(cam))
@@ -429,16 +497,31 @@ class RoboCasaEnvFacade(BaseEnvFacade):
         rect = mujoco.MjrRect(0, 0, w, h)
         rgb = np.zeros((h, w, 3), dtype=np.uint8)
         raw_d = np.ones((h, w), dtype=np.float32) if depth else None
-        for attempt in range(6):
-            self._gl_ctx.make_current()
+        with self._gl_transaction():
+            self._ensure_mj_renderer(h, w)
             mujoco.mjv_updateScene(
                 m, d, self._mjv_opt, None, mjv_cam, mujoco.mjtCatBit.mjCAT_ALL.value, self._mjv_scene
             )
-            mujoco.mjr_render(rect, self._mjv_scene, self._mjr_ctx)
-            mujoco.mjr_readPixels(rgb, raw_d, rect, self._mjr_ctx)
-            if int(rgb.max()) > 0:
-                break
-            time.sleep(0.03 * (attempt + 1))
+            if self._gl_needs_warmup:
+                rw, rh = min(32, w), min(32, h)
+                r_warm = mujoco.MjrRect(0, 0, rw, rh)
+                b_warm = np.empty((rh, rw, 3), dtype=np.uint8)
+                mujoco.mjr_setBuffer(mujoco.mjtFramebuffer.mjFB_OFFSCREEN.value, self._mjr_ctx)
+                mujoco.mjr_render(r_warm, self._mjv_scene, self._mjr_ctx)
+                mujoco.mjr_readPixels(b_warm, None, r_warm, self._mjr_ctx)
+                self._gl_needs_warmup = False
+            for attempt in range(4):
+                self._gl_ctx.make_current()
+                mujoco.mjr_setBuffer(mujoco.mjtFramebuffer.mjFB_OFFSCREEN.value, self._mjr_ctx)
+                mujoco.mjr_render(rect, self._mjv_scene, self._mjr_ctx)
+                mujoco.mjr_finish()
+                mujoco.mjr_readPixels(rgb, raw_d, rect, self._mjr_ctx)
+                if _is_valid_rgb(rgb):
+                    break
+                time.sleep(0.004 * (attempt + 1))
+                mujoco.mjv_updateScene(
+                    m, d, self._mjv_opt, None, mjv_cam, mujoco.mjtCatBit.mjCAT_ALL.value, self._mjv_scene
+                )
         if depth and raw_d is not None:
             d_clamped = np.clip(np.nan_to_num(raw_d, nan=1.0, posinf=1.0, neginf=0.0), 0.0, 1.0)
             metric = CU.get_real_depth_map(self.env.sim, d_clamped[..., None])[..., 0]
@@ -451,7 +534,8 @@ class RoboCasaEnvFacade(BaseEnvFacade):
         """Render multiple cameras raw (bottom-up uint8) in a single MainThread RPC."""
         h = int(height or self.camera_h)
         w = int(width or self.camera_w)
-        return {str(cam): self.render_raw(str(cam), h, w, False) for cam in camera_names}
+        with self._gl_transaction():
+            return {str(cam): self.render_raw(str(cam), h, w, False) for cam in camera_names}
 
     def get_camera_meta(
         self, camera_name: str, height: int | None = None, width: int | None = None
@@ -514,25 +598,38 @@ class RoboCasaEnvFacade(BaseEnvFacade):
         return int(self.env.action_dim)
 
     def close(self) -> None:
+        if self._closed:
+            return
+        self._closed = True
+        lock_cm = egl_gpu_lock() if self._owns_gl_ctx else contextlib.nullcontext()
         try:
-            if self._gl_ctx is not None:
-                try:
-                    self._gl_ctx.make_current()
-                except Exception:
-                    pass
-            if self._mjr_ctx is not None:
-                try:
-                    self._mjr_ctx.free()
-                except Exception:
-                    pass
-                self._mjr_ctx = None
-            if self._gl_ctx is not None:
-                try:
-                    self._gl_ctx.free()
-                except Exception:
-                    pass
-                self._gl_ctx = None
-            self.env.close()
+            with lock_cm:
+                if self._gl_ctx is not None:
+                    try:
+                        self._gl_ctx.make_current()
+                    except Exception:
+                        pass
+                if self._mjr_ctx is not None:
+                    old_mjr = self._mjr_ctx
+                    self._mjr_ctx = None
+                    try:
+                        old_mjr.free()
+                    except Exception:
+                        pass
+                if self._owns_gl_ctx and self._gl_ctx is not None:
+                    old_gl = self._gl_ctx
+                    self._gl_ctx = None
+                    try:
+                        old_gl.free()
+                    except Exception:
+                        release_egl_context_current(old_gl)
+                self._mj_model_ref = None
+                self._mjv_scene = None
+                self._mjv_opt = None
+                self._gl_max_w = 0
+                self._gl_max_h = 0
+                self._gl_needs_warmup = True
+                self.env.close()
         except Exception:
             pass
 
@@ -603,6 +700,135 @@ class RoboCasaEnvFacade(BaseEnvFacade):
             server.server_close()
 
 
+def serve_multi_slots(
+    slots: list[tuple[str, int]],
+    *,
+    split: str,
+    seed: int,
+    host: str,
+) -> None:
+    """Host multiple RoboCasa environments in one process sharing a single GLContext.
+
+    Eliminates cross-process EGL context-switch overhead on Hopper/H20 GPUs: all
+    per-slot ``MjrContext`` offscreen FBOs share one persistently-current
+    MainThread ``mujoco.GLContext`` while each slot exposes its own HTTP RPC port.
+    """
+    import mujoco
+
+    stop_event = threading.Event()
+    work_queue: queue.Queue = queue.Queue()
+    facades: list[RoboCasaEnvFacade] = []
+    servers: list[HttpRpcServer] = []
+    closed_slots: set[int] = set()
+    slot_lock = threading.Lock()
+
+    def _request_stop(*_a: Any) -> None:
+        stop_event.set()
+        work_queue.put(None)
+
+    signal.signal(signal.SIGTERM, _request_stop)
+    signal.signal(signal.SIGINT, _request_stop)
+
+    with egl_gpu_lock():
+        shared_gl_ctx = mujoco.GLContext(512, 512)
+        shared_gl_ctx.make_current()
+        try:
+            for task_name, _port in slots:
+                facade = RoboCasaEnvFacade(
+                    task_name,
+                    split=split,
+                    seed=seed,
+                    shared_gl_ctx=shared_gl_ctx,
+                    owns_gl_ctx=False,
+                )
+                facades.append(facade)
+
+            for idx, ((task_name, port), facade) in enumerate(zip(slots, facades)):
+                def _make_dispatch(slot_idx: int, slot_facade: RoboCasaEnvFacade):
+                    def dispatch(method: str, args: Any, kwargs: Any) -> Any:
+                        if method == "healthz":
+                            return {"status": "ok", "task_name": slot_facade.task_name}
+                        if method == "shutdown":
+                            with slot_lock:
+                                closed_slots.add(slot_idx)
+                                all_done = len(closed_slots) >= len(facades)
+                            if all_done:
+                                _request_stop()
+                            return {"ok": True}
+                        if stop_event.is_set():
+                            raise RuntimeError("env_server is shutting down")
+                        event = threading.Event()
+                        req = {
+                            "method": method,
+                            "args": args,
+                            "kwargs": kwargs,
+                            "result": None,
+                            "error": None,
+                        }
+                        work_queue.put((slot_facade, event, req))
+                        event.wait()
+                        if req["error"]:
+                            raise RuntimeError(req["error"])
+                        return req["result"]
+                    return dispatch
+
+                srv = HttpRpcServer((host, int(port)), _make_dispatch(idx, facade))
+                servers.append(srv)
+                bound_host, bound_port = srv.server_address
+                bound_host = "127.0.0.1" if bound_host == "0.0.0.0" else bound_host
+                url = f"http://{bound_host}:{bound_port}"
+                print(f"RPC server listening on {url} (slot={task_name})", flush=True)
+                logger.info("RPC server listening on %s (slot=%s)", url, task_name)
+                threading.Thread(
+                    target=srv.serve_forever,
+                    name=f"rpc-server-{idx}",
+                    daemon=True,
+                ).start()
+
+            while not stop_event.is_set():
+                try:
+                    item = work_queue.get(timeout=0.5)
+                except queue.Empty:
+                    continue
+                if item is None:
+                    break
+                slot_facade, event, req = item
+                try:
+                    req["result"] = slot_facade._dispatch(
+                        req["method"], req["args"], req["kwargs"]
+                    )
+                except Exception:
+                    req["error"] = traceback.format_exc()
+                event.set()
+        finally:
+            stop_event.set()
+            for srv in servers:
+                try:
+                    srv.shutdown()
+                except Exception:
+                    pass
+            while True:
+                try:
+                    pending = work_queue.get_nowait()
+                except queue.Empty:
+                    break
+                if pending is not None:
+                    _, p_evt, p_req = pending
+                    p_req["error"] = "env_server shutting down"
+                    p_evt.set()
+            for facade in facades:
+                facade.close()
+            try:
+                shared_gl_ctx.free()
+            except Exception:
+                release_egl_context_current(shared_gl_ctx)
+            for srv in servers:
+                try:
+                    srv.server_close()
+                except Exception:
+                    pass
+
+
 def main() -> None:
     p = argparse.ArgumentParser(description=__doc__)
     p.add_argument("--transport", choices=["socket", "http"], default="http")
@@ -613,6 +839,12 @@ def main() -> None:
     p.add_argument("--task-name", default="DeliverStraw")
     p.add_argument("--split", default="target")
     p.add_argument("--seed", type=int, default=42)
+    p.add_argument(
+        "--multi-slots",
+        type=str,
+        default=None,
+        help="Comma-separated TaskName:Port pairs served in one shared-GLContext process",
+    )
     args = p.parse_args()
 
     nv_egl_json = "/usr/share/glvnd/egl_vendor.d/10_nvidia.json"
@@ -624,6 +856,24 @@ def main() -> None:
         from rpent.utils.egl import configure_egl_device
 
         configure_egl_device(args.cuda_device)
+
+    if args.multi_slots:
+        parsed_slots: list[tuple[str, int]] = []
+        for entry in str(args.multi_slots).split(","):
+            entry = entry.strip()
+            if not entry:
+                continue
+            task_part, port_part = entry.rsplit(":", 1)
+            parsed_slots.append((task_part.strip(), int(port_part.strip())))
+        if not parsed_slots:
+            raise SystemExit("--multi-slots requires at least one TaskName:Port entry")
+        serve_multi_slots(
+            parsed_slots,
+            split=args.split,
+            seed=args.seed,
+            host=args.host,
+        )
+        return
 
     _hold = None
     if args.port:

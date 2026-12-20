@@ -28,7 +28,8 @@ class RoboCasaEnvClient(BaseEnvClient):
     _TIMEOUT_S = {
         **BaseEnvClient._TIMEOUT_S,
         "env.reset": 600.0,
-        "env.render_raw": 120.0,
+        "env.render_raw": 240.0,
+        "env.render_cameras": 240.0,
     }
 
     def __init__(self, client: RpcClient, *, expected_meta: dict[str, Any]) -> None:
@@ -86,7 +87,7 @@ class RoboCasaEnvClient(BaseEnvClient):
             "env.step_flat12",
             args=(flat_action,),
             kwargs=kwargs,
-            timeout_s=self._TIMEOUT_S["env.step"],
+            timeout_s=self._TIMEOUT_S["env.render_cameras"] if render else self._TIMEOUT_S["env.step"],
         )
         if not render:
             self.last_obs = result[0]
@@ -214,7 +215,7 @@ class RoboCasaEnvClient(BaseEnvClient):
         raw_map = self._client.call(
             "env.render_cameras",
             kwargs={"camera_names": resolved, "height": h, "width": w},
-            timeout_s=self._TIMEOUT_S["env.render_raw"],
+            timeout_s=self._TIMEOUT_S["env.render_cameras"],
         )
         return {
             name: np.ascontiguousarray(np.asarray(raw_map[self._resolve_cam(name)], dtype=np.uint8)[::-1])

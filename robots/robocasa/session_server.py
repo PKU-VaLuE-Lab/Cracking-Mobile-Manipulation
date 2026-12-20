@@ -158,14 +158,38 @@ def main(argv: list[str] | None = None) -> int:
     lock = threading.Lock()
     shutdown_evt = threading.Event()
 
+    last_good_summary: dict[str, Any] = {}
+
     def _write_eval_result() -> dict[str, Any]:
-        summary = toolkit.offline_eval_summary
+        nonlocal last_good_summary
+        prim = getattr(toolkit, "_primitives", None)
+        try:
+            summary = dict(toolkit.offline_eval_summary)
+            last_good_summary = dict(summary)
+        except Exception as exc:
+            logger.warning("offline_eval_summary fallback due to env RPC error: %s", exc)
+            prev = dict(last_good_summary) if last_good_summary else {}
+            prim_succ = bool(getattr(prim, "_episode_succeeded", False))
+            prim_steps = int(getattr(prim, "_physics_steps", 0) or 0)
+            summary = {
+                "task_name": str(prev.get("task_name") or args.task_name),
+                "episode_succeeded": bool(prev.get("episode_succeeded", False)) or prim_succ,
+                "physics_steps": max(int(prev.get("physics_steps", 0) or 0), prim_steps),
+                "steps_to_success": prev.get("steps_to_success"),
+                "physical_steps_used": int(getattr(toolkit, "_physical_steps_used", 0)),
+                "total_calls_used": int(getattr(toolkit, "_total_calls_used", 0)),
+                "declared_done": getattr(prim, "_declare_done_info", prev.get("declared_done")),
+                "env_rpc_error": str(exc),
+            }
         summary["seed"] = int(args.seed)
         summary["split"] = str(args.split)
-        (out_dir / "eval_result.json").write_text(
+        target = out_dir / "eval_result.json"
+        tmp = out_dir / f".eval_result.{os.getpid()}.tmp"
+        tmp.write_text(
             json.dumps(summary, indent=2, ensure_ascii=False) + "\n",
             encoding="utf-8",
         )
+        os.replace(tmp, target)
         return summary
 
     class Handler(BaseHTTPRequestHandler):
@@ -255,9 +279,20 @@ def main(argv: list[str] | None = None) -> int:
     except KeyboardInterrupt:
         pass
     finally:
-        _write_eval_result()
-        httpd.shutdown()
-        httpd.server_close()
+        try:
+            httpd.shutdown()
+            httpd.server_close()
+        except Exception:
+            pass
+        try:
+            with lock:
+                _write_eval_result()
+        except Exception:
+            logger.exception("Failed to write final eval_result.json")
+        try:
+            toolkit.close()
+        except Exception:
+            pass
         try:
             toolkit._primitives.env.close()
         except Exception:
