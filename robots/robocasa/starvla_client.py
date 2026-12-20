@@ -19,8 +19,10 @@ Wire format:
 """
 from __future__ import annotations
 
+import contextlib
 import http.client
 import json
+import os
 import struct
 import threading
 from typing import Any
@@ -31,6 +33,27 @@ import numpy as np
 _PREFIX = struct.Struct("!II")
 _MAX_HEADER_BYTES = 1 << 20
 _MAX_PAYLOAD_BYTES = 64 << 20
+
+
+@contextlib.contextmanager
+def _maybe_gpu_mutex():
+    """Optionally serialize GPU compute RPCs against colocated EGL rendering.
+
+    When ``RPENT_GPU_MUTEX_DEVICE`` is set to the ``MUJOCO_EGL_DEVICE_ID``
+    index of the shared GPU (note: verify the EGL index from ``env_server``
+    logs if EGL and CUDA device numbering differ on multi-GPU hosts), acquires
+    ``egl_gpu_lock(dev)`` around the synchronous HTTP inference call so active
+    CUDA compute never overlaps with active OpenGL/EGL rendering on the same
+    Hopper/H20 device.
+    """
+    dev = (os.environ.get("RPENT_GPU_MUTEX_DEVICE") or "").strip()
+    if not dev:
+        yield
+        return
+    from rpent.utils.egl import egl_gpu_lock
+
+    with egl_gpu_lock(dev):
+        yield
 
 
 def _encode_packet(arrays: dict[str, np.ndarray], **metadata: Any) -> bytes:
@@ -92,7 +115,7 @@ def parse_starvla_endpoint(endpoint: str | tuple[str, int]) -> tuple[str, int]:
 class StarVLAClient:
     """Persistent HTTP/1.1 client for ``starvla_robocasa_http_server.py``."""
 
-    def __init__(self, host: str, port: int, *, timeout_s: float = 60.0) -> None:
+    def __init__(self, host: str, port: int, *, timeout_s: float = 120.0) -> None:
         self.host = str(host)
         self.port = int(port)
         self.timeout_s = float(timeout_s)
@@ -171,7 +194,8 @@ class StarVLAClient:
             "Content-Length": str(len(body)),
             "Connection": "keep-alive",
         }
-        with self._lock:
+        raw: bytes | None = None
+        with self._lock, _maybe_gpu_mutex():
             for attempt in range(2):
                 try:
                     conn = self._get_conn()
@@ -182,16 +206,18 @@ class StarVLAClient:
                         raise RuntimeError(
                             f"StarVLA /infer HTTP {resp.status}: {raw.decode('utf-8', 'replace')[:300]}"
                         )
-                    _, arrays = _decode_packet(raw)
-                    actions = np.asarray(arrays["actions"], dtype=np.float64)
-                    if actions.ndim != 2 or actions.shape[-1] != 12:
-                        raise RuntimeError(f"Expected (T, 12) actions, got {actions.shape}")
-                    return actions
+                    break
                 except Exception:
                     self._reset_conn()
                     if attempt == 1:
                         raise
-        raise RuntimeError("StarVLA inference failed")
+        if raw is None:
+            raise RuntimeError("StarVLA inference failed")
+        _, arrays = _decode_packet(raw)
+        actions = np.asarray(arrays["actions"], dtype=np.float64)
+        if actions.ndim != 2 or actions.shape[-1] != 12:
+            raise RuntimeError(f"Expected (T, 12) actions, got {actions.shape}")
+        return actions
 
     def reset_session(self, session_id: str | None = None) -> dict[str, Any]:
         """No-op: StarVLA QwenPI RoboCasa policy is single-frame stateless."""

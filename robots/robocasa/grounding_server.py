@@ -104,80 +104,87 @@ class GroundingSamEngine:
         prompt = _format_gdino_prompt(target)
 
         with self._lock, torch.inference_mode():
-            dino_inputs = self._dino_proc(
-                images=pil_img, text=prompt, return_tensors="pt"
-            ).to(self.device)
-            dino_outputs = self._dino_model(**dino_inputs)
+            try:
+                dino_inputs = self._dino_proc(
+                    images=pil_img, text=prompt, return_tensors="pt"
+                ).to(self.device)
+                dino_outputs = self._dino_model(**dino_inputs)
 
-            # Try primary threshold, then gentle fallback if nothing passed.
-            import inspect as _inspect
-            _pp_sig = _inspect.signature(self._dino_proc.post_process_grounded_object_detection).parameters
-            _box_kw = "threshold" if "threshold" in _pp_sig else "box_threshold"
-            chosen = None
-            for b_th, t_th in (
-                (float(box_threshold), float(text_threshold)),
-                (min(0.18, float(box_threshold)), min(0.15, float(text_threshold))),
-            ):
-                results = self._dino_proc.post_process_grounded_object_detection(
-                    dino_outputs,
-                    dino_inputs.input_ids,
-                    **{_box_kw: b_th, "text_threshold": t_th, "target_sizes": [(h, w)]},
-                )
-                res = results[0] if results else {}
-                boxes = res.get("boxes")
-                scores = res.get("scores")
-                if boxes is not None and len(boxes) > 0:
-                    scores_np = scores.detach().float().cpu().numpy()
-                    boxes_np = boxes.detach().float().cpu().numpy()
-                    best_idx = int(np.argmax(scores_np))
-                    best_box = [float(v) for v in boxes_np[best_idx]]
-                    # Clip box strictly inside image bounds.
-                    x0 = max(0.0, min(float(w - 1), best_box[0]))
-                    y0 = max(0.0, min(float(h - 1), best_box[1]))
-                    x1 = max(x0 + 1.0, min(float(w), best_box[2]))
-                    y1 = max(y0 + 1.0, min(float(h), best_box[3]))
-                    chosen = (float(scores_np[best_idx]), [x0, y0, x1, y1])
-                    break
+                # Try primary threshold, then gentle fallback if nothing passed.
+                import inspect as _inspect
+                _pp_sig = _inspect.signature(self._dino_proc.post_process_grounded_object_detection).parameters
+                _box_kw = "threshold" if "threshold" in _pp_sig else "box_threshold"
+                chosen = None
+                for b_th, t_th in (
+                    (float(box_threshold), float(text_threshold)),
+                    (min(0.18, float(box_threshold)), min(0.15, float(text_threshold))),
+                ):
+                    results = self._dino_proc.post_process_grounded_object_detection(
+                        dino_outputs,
+                        dino_inputs.input_ids,
+                        **{_box_kw: b_th, "text_threshold": t_th, "target_sizes": [(h, w)]},
+                    )
+                    res = results[0] if results else {}
+                    boxes = res.get("boxes")
+                    scores = res.get("scores")
+                    if boxes is not None and len(boxes) > 0:
+                        scores_np = scores.detach().float().cpu().numpy()
+                        boxes_np = boxes.detach().float().cpu().numpy()
+                        best_idx = int(np.argmax(scores_np))
+                        best_box = [float(v) for v in boxes_np[best_idx]]
+                        # Clip box strictly inside image bounds.
+                        x0 = max(0.0, min(float(w - 1), best_box[0]))
+                        y0 = max(0.0, min(float(h - 1), best_box[1]))
+                        x1 = max(x0 + 1.0, min(float(w), best_box[2]))
+                        y1 = max(y0 + 1.0, min(float(h), best_box[3]))
+                        chosen = (float(scores_np[best_idx]), [x0, y0, x1, y1])
+                        break
 
-            if chosen is None:
+                if chosen is None:
+                    return {
+                        "found": False,
+                        "score": None,
+                        "box": None,
+                        "reason": f"Grounding DINO found no detection for {target!r}",
+                    }
+
+                score, box = chosen
+                sam_inputs = self._sam_proc(
+                    pil_img,
+                    input_boxes=[[box]],
+                    return_tensors="pt",
+                ).to(self.device)
+                sam_outputs = self._sam_model(**sam_inputs, multimask_output=True)
+                masks = self._sam_proc.image_processor.post_process_masks(
+                    sam_outputs.pred_masks.cpu(),
+                    sam_inputs["original_sizes"].cpu(),
+                    sam_inputs["reshaped_input_sizes"].cpu(),
+                )[0]  # (1, 3, H, W)
+                iou_scores = sam_outputs.iou_scores[0, 0].detach().float().cpu().numpy()
+                best_m = int(np.argmax(iou_scores))
+                mask = (masks[0, best_m].numpy() > 0)
+                if not bool(mask.any()):
+                    return {
+                        "found": False,
+                        "score": score,
+                        "box": box,
+                        "reason": f"SAM produced an empty mask for {target!r}",
+                    }
+
                 return {
-                    "found": False,
-                    "score": None,
-                    "box": None,
-                    "reason": f"Grounding DINO found no detection for {target!r}",
-                }
-
-            score, box = chosen
-            sam_inputs = self._sam_proc(
-                pil_img,
-                input_boxes=[[box]],
-                return_tensors="pt",
-            ).to(self.device)
-            sam_outputs = self._sam_model(**sam_inputs, multimask_output=True)
-            masks = self._sam_proc.image_processor.post_process_masks(
-                sam_outputs.pred_masks.cpu(),
-                sam_inputs["original_sizes"].cpu(),
-                sam_inputs["reshaped_input_sizes"].cpu(),
-            )[0]  # (1, 3, H, W)
-            iou_scores = sam_outputs.iou_scores[0, 0].detach().float().cpu().numpy()
-            best_m = int(np.argmax(iou_scores))
-            mask = (masks[0, best_m].numpy() > 0)
-            if not bool(mask.any()):
-                return {
-                    "found": False,
+                    "found": True,
                     "score": score,
+                    "sam_iou": float(iou_scores[best_m]),
                     "box": box,
-                    "reason": f"SAM produced an empty mask for {target!r}",
+                    "mask_shape": [int(h), int(w)],
+                    "mask_png_base64": _encode_mask_png(mask),
                 }
-
-            return {
-                "found": True,
-                "score": score,
-                "sam_iou": float(iou_scores[best_m]),
-                "box": box,
-                "mask_shape": [int(h), int(w)],
-                "mask_png_base64": _encode_mask_png(mask),
-            }
+            finally:
+                if self.device.startswith("cuda"):
+                    try:
+                        torch.cuda.synchronize(self.device)
+                    except Exception:
+                        pass
 
 
 def serve_grounding(

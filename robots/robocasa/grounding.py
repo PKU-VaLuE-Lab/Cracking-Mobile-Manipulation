@@ -17,9 +17,11 @@ Appendix D.3, and Table 7):
 from __future__ import annotations
 
 import base64
+import contextlib
 import io
 import json
 import math
+import os
 import urllib.request
 from dataclasses import dataclass
 from typing import Any
@@ -27,6 +29,27 @@ from typing import Any
 import imageio.v2 as imageio
 import numpy as np
 from scipy.ndimage import binary_erosion
+
+_NO_PROXY_OPENER = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+
+
+@contextlib.contextmanager
+def _maybe_gpu_mutex():
+    """Optionally serialize grounding RPCs against colocated EGL rendering.
+
+    When ``RPENT_GPU_MUTEX_DEVICE`` is set to the ``MUJOCO_EGL_DEVICE_ID``
+    index of the shared GPU (verify the EGL index from ``env_server`` logs if
+    EGL and CUDA numbering differ), acquires ``egl_gpu_lock(dev)`` around the
+    HTTP ``/segment`` call.
+    """
+    dev = (os.environ.get("RPENT_GPU_MUTEX_DEVICE") or "").strip()
+    if not dev:
+        yield
+        return
+    from rpent.utils.egl import egl_gpu_lock
+
+    with egl_gpu_lock(dev):
+        yield
 
 # Paper Table 7 stance thresholds (meters, horizontal distance in robot frame)
 STANCE_REACHABLE_MAX_M = 0.75
@@ -75,12 +98,12 @@ class GroundedTarget3D:
 class GroundingSamClient:
     """HTTP client for :mod:`robots.robocasa.grounding_server`."""
 
-    def __init__(self, base_url: str, *, timeout_s: float = 60.0) -> None:
+    def __init__(self, base_url: str, *, timeout_s: float = 120.0) -> None:
         self.base_url = base_url.rstrip("/")
         self.timeout_s = float(timeout_s)
 
     def healthz(self) -> dict[str, Any]:
-        with urllib.request.urlopen(
+        with _NO_PROXY_OPENER.open(
             f"{self.base_url}/healthz", timeout=min(10.0, self.timeout_s)
         ) as resp:
             return json.loads(resp.read().decode("utf-8"))
@@ -109,8 +132,10 @@ class GroundingSamClient:
             headers={"Content-Type": "application/json"},
             method="POST",
         )
-        with urllib.request.urlopen(req, timeout=self.timeout_s) as resp:
-            data = json.loads(resp.read().decode("utf-8"))
+        with _maybe_gpu_mutex():
+            with _NO_PROXY_OPENER.open(req, timeout=self.timeout_s) as resp:
+                raw_resp = resp.read()
+        data = json.loads(raw_resp.decode("utf-8"))
         if not data.get("found"):
             return SegmentationResult(
                 found=False,

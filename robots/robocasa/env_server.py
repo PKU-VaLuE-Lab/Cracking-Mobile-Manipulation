@@ -69,6 +69,42 @@ def _is_valid_rgb(rgb: np.ndarray) -> bool:
     return True
 
 
+def _warmup_gl_context() -> None:
+    """Warm up a fresh EGL context with a tiny offscreen FBO before slot allocation."""
+    try:
+        import mujoco
+
+        xml = (
+            '<mujoco><visual><quality offsamples="0"/></visual>'
+            '<worldbody><light pos="0 0 2"/>'
+            '<geom type="box" size=".2 .2 .2" rgba=".8 .4 .2 1"/></worldbody></mujoco>'
+        )
+        wm = mujoco.MjModel.from_xml_string(xml)
+        wd = mujoco.MjData(wm)
+        mujoco.mj_forward(wm, wd)
+        wscn = mujoco.MjvScene(wm, maxgeom=64)
+        wopt = mujoco.MjvOption()
+        wcam = mujoco.MjvCamera()
+        mujoco.mjv_updateScene(
+            wm, wd, wopt, None, wcam, mujoco.mjtCatBit.mjCAT_ALL.value, wscn
+        )
+        wcon = mujoco.MjrContext(wm, mujoco.mjtFontScale.mjFONTSCALE_150.value)
+        try:
+            wrect = mujoco.MjrRect(0, 0, 32, 32)
+            wbuf = np.zeros((32, 32, 3), dtype=np.uint8)
+            for _ in range(3):
+                mujoco.mjr_setBuffer(mujoco.mjtFramebuffer.mjFB_OFFSCREEN.value, wcon)
+                mujoco.mjr_render(wrect, wscn, wcon)
+                mujoco.mjr_finish()
+                mujoco.mjr_readPixels(wbuf, None, wrect, wcon)
+                if int(wbuf.max()) > 0:
+                    break
+        finally:
+            wcon.free()
+    except Exception:
+        pass
+
+
 def _split_kwargs(split: str | None) -> dict[str, Any]:
     """Match RoboCasa365's official split -> layout/style selection."""
     if split == "target":
@@ -157,6 +193,7 @@ class RoboCasaEnvFacade(BaseEnvFacade):
         self._mjr_ctx: Any = None
         self._gl_tx_depth: int = 0
         self._gl_needs_warmup: bool = True
+        self._fbo_rebuilds: int = 0
         self._closed: bool = False
 
         random.seed(self.seed)
@@ -410,12 +447,11 @@ class RoboCasaEnvFacade(BaseEnvFacade):
 
     @contextlib.contextmanager
     def _gl_transaction(self):
-        """Serialize GPU EGL access across processes and unbind on exit."""
-        if not self._owns_gl_ctx:
-            # Shared single-process multi-slot mode: process-level MainThread owns
-            # the GPU lock and keeps one GLContext bound across all slots.
-            yield
-            return
+        """Serialize GPU EGL access across processes, flush, and optionally unbind."""
+        should_unbind = (
+            self._owns_gl_ctx
+            or os.environ.get("RPENT_MULTI_SLOT_UNBIND_GL", "0") == "1"
+        )
         with egl_gpu_lock():
             self._gl_tx_depth += 1
             try:
@@ -431,8 +467,9 @@ class RoboCasaEnvFacade(BaseEnvFacade):
                             mujoco.mjr_finish()
                     except Exception:
                         pass
-                    release_egl_context_current(self._gl_ctx)
-                    self._gl_needs_warmup = True
+                    if should_unbind:
+                        release_egl_context_current(self._gl_ctx)
+                        self._gl_needs_warmup = True
 
     def _ensure_mj_renderer(self, h: int, w: int) -> None:
         """Lazily initialize a single MainThread MuJoCo C++ GLContext & MjrContext."""
@@ -450,6 +487,15 @@ class RoboCasaEnvFacade(BaseEnvFacade):
         if self._gl_ctx is None:
             self._gl_ctx = mujoco.GLContext(req_w, req_h)
             self._gl_max_w, self._gl_max_h = req_w, req_h
+            self._gl_ctx.make_current()
+            _warmup_gl_context()
+        try:
+            from mujoco.egl import egl_ext as EGL
+
+            if not EGL.eglGetCurrentContext():
+                self._gl_needs_warmup = True
+        except Exception:
+            pass
         self._gl_ctx.make_current()
         if self._mj_model_ref is not m or self._mjr_ctx is None or need_resize:
             if self._mjr_ctx is not None:
@@ -518,6 +564,26 @@ class RoboCasaEnvFacade(BaseEnvFacade):
                 mujoco.mjr_readPixels(rgb, raw_d, rect, self._mjr_ctx)
                 if _is_valid_rgb(rgb):
                     break
+                if attempt == 1 and self._fbo_rebuilds < 6:
+                    self._fbo_rebuilds += 1
+                    logger.warning(
+                        "Rebuilding incomplete MjrContext FBO for %s (rebuild=%d)",
+                        self.task_name,
+                        self._fbo_rebuilds,
+                    )
+                    if self._mjr_ctx is not None:
+                        old_mjr = self._mjr_ctx
+                        self._mjr_ctx = None
+                        try:
+                            old_mjr.free()
+                        except Exception:
+                            pass
+                    self._mjr_ctx = mujoco.MjrContext(
+                        m, mujoco.mjtFontScale.mjFONTSCALE_150.value
+                    )
+                    mujoco.mjr_setBuffer(
+                        mujoco.mjtFramebuffer.mjFB_OFFSCREEN.value, self._mjr_ctx
+                    )
                 time.sleep(0.004 * (attempt + 1))
                 mujoco.mjv_updateScene(
                     m, d, self._mjv_opt, None, mjv_cam, mujoco.mjtCatBit.mjCAT_ALL.value, self._mjv_scene
@@ -601,9 +667,8 @@ class RoboCasaEnvFacade(BaseEnvFacade):
         if self._closed:
             return
         self._closed = True
-        lock_cm = egl_gpu_lock() if self._owns_gl_ctx else contextlib.nullcontext()
         try:
-            with lock_cm:
+            with egl_gpu_lock():
                 if self._gl_ctx is not None:
                     try:
                         self._gl_ctx.make_current()
@@ -623,6 +688,17 @@ class RoboCasaEnvFacade(BaseEnvFacade):
                         old_gl.free()
                     except Exception:
                         release_egl_context_current(old_gl)
+                elif self._gl_ctx is not None:
+                    try:
+                        import mujoco
+                        from mujoco.egl import egl_ext as EGL
+
+                        if EGL.eglGetCurrentContext():
+                            mujoco.mjr_finish()
+                    except Exception:
+                        pass
+                    if os.environ.get("RPENT_MULTI_SLOT_UNBIND_GL", "0") == "1":
+                        release_egl_context_current(self._gl_ctx)
                 self._mj_model_ref = None
                 self._mjv_scene = None
                 self._mjv_opt = None
@@ -732,101 +808,110 @@ def serve_multi_slots(
     with egl_gpu_lock():
         shared_gl_ctx = mujoco.GLContext(512, 512)
         shared_gl_ctx.make_current()
+        _warmup_gl_context()
         try:
-            for task_name, _port in slots:
-                facade = RoboCasaEnvFacade(
-                    task_name,
-                    split=split,
-                    seed=seed,
-                    shared_gl_ctx=shared_gl_ctx,
-                    owns_gl_ctx=False,
+            mujoco.mjr_finish()
+        except Exception:
+            pass
+        if os.environ.get("RPENT_MULTI_SLOT_UNBIND_GL", "0") == "1":
+            release_egl_context_current(shared_gl_ctx)
+
+    try:
+        for task_name, _port in slots:
+            facade = RoboCasaEnvFacade(
+                task_name,
+                split=split,
+                seed=seed,
+                shared_gl_ctx=shared_gl_ctx,
+                owns_gl_ctx=False,
+            )
+            facades.append(facade)
+
+        for idx, ((task_name, port), facade) in enumerate(zip(slots, facades)):
+            def _make_dispatch(slot_idx: int, slot_facade: RoboCasaEnvFacade):
+                def dispatch(method: str, args: Any, kwargs: Any) -> Any:
+                    if method == "healthz":
+                        return {"status": "ok", "task_name": slot_facade.task_name}
+                    if method == "shutdown":
+                        with slot_lock:
+                            closed_slots.add(slot_idx)
+                            all_done = len(closed_slots) >= len(facades)
+                        if all_done:
+                            _request_stop()
+                        return {"ok": True}
+                    if stop_event.is_set():
+                        raise RuntimeError("env_server is shutting down")
+                    event = threading.Event()
+                    req = {
+                        "method": method,
+                        "args": args,
+                        "kwargs": kwargs,
+                        "result": None,
+                        "error": None,
+                    }
+                    work_queue.put((slot_facade, event, req))
+                    event.wait()
+                    if req["error"]:
+                        raise RuntimeError(req["error"])
+                    return req["result"]
+                return dispatch
+
+            srv = HttpRpcServer((host, int(port)), _make_dispatch(idx, facade))
+            servers.append(srv)
+            bound_host, bound_port = srv.server_address
+            bound_host = "127.0.0.1" if bound_host == "0.0.0.0" else bound_host
+            url = f"http://{bound_host}:{bound_port}"
+            print(f"RPC server listening on {url} (slot={task_name})", flush=True)
+            logger.info("RPC server listening on %s (slot=%s)", url, task_name)
+            threading.Thread(
+                target=srv.serve_forever,
+                name=f"rpc-server-{idx}",
+                daemon=True,
+            ).start()
+
+        while not stop_event.is_set():
+            try:
+                item = work_queue.get(timeout=0.5)
+            except queue.Empty:
+                continue
+            if item is None:
+                break
+            slot_facade, event, req = item
+            try:
+                req["result"] = slot_facade._dispatch(
+                    req["method"], req["args"], req["kwargs"]
                 )
-                facades.append(facade)
-
-            for idx, ((task_name, port), facade) in enumerate(zip(slots, facades)):
-                def _make_dispatch(slot_idx: int, slot_facade: RoboCasaEnvFacade):
-                    def dispatch(method: str, args: Any, kwargs: Any) -> Any:
-                        if method == "healthz":
-                            return {"status": "ok", "task_name": slot_facade.task_name}
-                        if method == "shutdown":
-                            with slot_lock:
-                                closed_slots.add(slot_idx)
-                                all_done = len(closed_slots) >= len(facades)
-                            if all_done:
-                                _request_stop()
-                            return {"ok": True}
-                        if stop_event.is_set():
-                            raise RuntimeError("env_server is shutting down")
-                        event = threading.Event()
-                        req = {
-                            "method": method,
-                            "args": args,
-                            "kwargs": kwargs,
-                            "result": None,
-                            "error": None,
-                        }
-                        work_queue.put((slot_facade, event, req))
-                        event.wait()
-                        if req["error"]:
-                            raise RuntimeError(req["error"])
-                        return req["result"]
-                    return dispatch
-
-                srv = HttpRpcServer((host, int(port)), _make_dispatch(idx, facade))
-                servers.append(srv)
-                bound_host, bound_port = srv.server_address
-                bound_host = "127.0.0.1" if bound_host == "0.0.0.0" else bound_host
-                url = f"http://{bound_host}:{bound_port}"
-                print(f"RPC server listening on {url} (slot={task_name})", flush=True)
-                logger.info("RPC server listening on %s (slot=%s)", url, task_name)
-                threading.Thread(
-                    target=srv.serve_forever,
-                    name=f"rpc-server-{idx}",
-                    daemon=True,
-                ).start()
-
-            while not stop_event.is_set():
-                try:
-                    item = work_queue.get(timeout=0.5)
-                except queue.Empty:
-                    continue
-                if item is None:
-                    break
-                slot_facade, event, req = item
-                try:
-                    req["result"] = slot_facade._dispatch(
-                        req["method"], req["args"], req["kwargs"]
-                    )
-                except Exception:
-                    req["error"] = traceback.format_exc()
-                event.set()
-        finally:
-            stop_event.set()
-            for srv in servers:
-                try:
-                    srv.shutdown()
-                except Exception:
-                    pass
-            while True:
-                try:
-                    pending = work_queue.get_nowait()
-                except queue.Empty:
-                    break
-                if pending is not None:
-                    _, p_evt, p_req = pending
-                    p_req["error"] = "env_server shutting down"
-                    p_evt.set()
+            except Exception:
+                req["error"] = traceback.format_exc()
+            event.set()
+    finally:
+        stop_event.set()
+        for srv in servers:
+            try:
+                srv.shutdown()
+            except Exception:
+                pass
+        while True:
+            try:
+                pending = work_queue.get_nowait()
+            except queue.Empty:
+                break
+            if pending is not None:
+                _, p_evt, p_req = pending
+                p_req["error"] = "env_server shutting down"
+                p_evt.set()
+        with egl_gpu_lock():
             for facade in facades:
                 facade.close()
             try:
                 shared_gl_ctx.free()
             except Exception:
                 release_egl_context_current(shared_gl_ctx)
-            for srv in servers:
-                try:
-                    srv.server_close()
-                except Exception:
-                    pass
+        for srv in servers:
+            try:
+                srv.server_close()
+            except Exception:
+                pass
 
 
 def main() -> None:

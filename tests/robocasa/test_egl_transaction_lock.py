@@ -227,19 +227,42 @@ def test_downsample_model_textures_guards_aliased_slices_and_alignment():
     assert (int(non_pot.tex_width[0]) * 3) % 4 == 0
 
 
-def test_facade_close_respects_owns_gl_ctx_false():
+def test_facade_close_respects_owns_gl_ctx_false(tmp_path, monkeypatch):
     from robots.robocasa.env_server import RoboCasaEnvFacade
+
+    monkeypatch.setenv("ROBOCASA_EGL_LOCK_DIR", str(tmp_path))
+    monkeypatch.setenv("MUJOCO_EGL_DEVICE_ID", "6")
+    monkeypatch.delenv("ROBOSUITE_EGL_HW_FLOCK", raising=False)
 
     calls = []
     facade = RoboCasaEnvFacade.__new__(RoboCasaEnvFacade)
     facade._closed = False
     facade._owns_gl_ctx = False
+    facade._gl_tx_depth = 0
+    facade._gl_needs_warmup = False
     facade._gl_ctx = types.SimpleNamespace(
         make_current=lambda: calls.append("gl_make_current"),
         free=lambda: calls.append("gl_free"),
     )
     facade._mjr_ctx = types.SimpleNamespace(free=lambda: calls.append("mjr_free"))
     facade.env = types.SimpleNamespace(close=lambda: calls.append("env_close"))
+
+    outer = tmp_path / "robocasa365_egl_gpu_6.lock"
+    with facade._gl_transaction():
+        assert outer.is_file()
+        fd = os.open(str(outer), os.O_RDWR)
+        try:
+            with pytest.raises(BlockingIOError):
+                fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        finally:
+            os.close(fd)
+    # Released cleanly on _gl_transaction exit
+    fd = os.open(str(outer), os.O_RDWR)
+    try:
+        fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        fcntl.flock(fd, fcntl.LOCK_UN)
+    finally:
+        os.close(fd)
 
     facade.close()
     assert calls == ["gl_make_current", "mjr_free", "env_close"]
@@ -249,3 +272,42 @@ def test_facade_close_respects_owns_gl_ctx_false():
     # Second close is a no-op
     facade.close()
     assert calls == ["gl_make_current", "mjr_free", "env_close"]
+
+
+def test_gpu_mutex_helper_in_starvla_and_grounding(tmp_path, monkeypatch):
+    from robots.robocasa.grounding import _maybe_gpu_mutex as g_mutex
+    from robots.robocasa.starvla_client import _maybe_gpu_mutex as v_mutex
+
+    monkeypatch.setenv("ROBOCASA_EGL_LOCK_DIR", str(tmp_path))
+    monkeypatch.delenv("ROBOSUITE_EGL_HW_FLOCK", raising=False)
+
+    # No-op when RPENT_GPU_MUTEX_DEVICE is unset
+    monkeypatch.delenv("RPENT_GPU_MUTEX_DEVICE", raising=False)
+    with v_mutex(), g_mutex():
+        assert list(tmp_path.iterdir()) == []
+
+    # Acquires egl_gpu_lock("6") when RPENT_GPU_MUTEX_DEVICE=6
+    monkeypatch.setenv("RPENT_GPU_MUTEX_DEVICE", "6")
+    outer = tmp_path / "robocasa365_egl_gpu_6.lock"
+    for cm in (v_mutex, g_mutex):
+        with cm():
+            assert outer.is_file()
+            fd = os.open(str(outer), os.O_RDWR)
+            try:
+                with pytest.raises(BlockingIOError):
+                    fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            finally:
+                os.close(fd)
+        fd = os.open(str(outer), os.O_RDWR)
+        try:
+            fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            fcntl.flock(fd, fcntl.LOCK_UN)
+        finally:
+            os.close(fd)
+
+
+def test_warmup_gl_context_never_raises_without_mujoco(monkeypatch):
+    from robots.robocasa.env_server import _warmup_gl_context
+
+    monkeypatch.setitem(sys.modules, "mujoco", types.SimpleNamespace())
+    _warmup_gl_context()  # must swallow gracefully when GL/MuJoCo bindings are absent
