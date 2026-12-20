@@ -123,6 +123,14 @@ class RoboCasaEnvFacade(BaseEnvFacade):
         self._last_obs: dict[str, Any] = {}
         self._cam_fallback: dict[str, str] = {}
         self._cam_substitutions: dict[str, str] = {}
+        # Single-GLContext native MuJoCo C++ offscreen renderer (owned strictly by MainThread)
+        self._gl_ctx: Any = None
+        self._gl_max_w: int = 0
+        self._gl_max_h: int = 0
+        self._mj_model_ref: Any = None
+        self._mjv_scene: Any = None
+        self._mjv_opt: Any = None
+        self._mjr_ctx: Any = None
 
         controller_config = load_composite_controller_config(
             controller=None, robot="PandaOmron"
@@ -135,7 +143,7 @@ class RoboCasaEnvFacade(BaseEnvFacade):
             camera_widths=self.camera_w,
             camera_heights=self.camera_h,
             has_renderer=False,
-            has_offscreen_renderer=True,
+            has_offscreen_renderer=False,
             ignore_done=True,
             use_object_obs=False,
             use_camera_obs=use_camera_obs,
@@ -155,8 +163,10 @@ class RoboCasaEnvFacade(BaseEnvFacade):
     def _register_rpc(self) -> None:
         super()._register_rpc()
         self._rpc["env.step_flat12"] = self.step_flat12
+        self._rpc["env.step_batch_flat12"] = self.step_batch_flat12
         self._rpc["env.reassemble_env_action"] = self.reassemble_env_action
         self._rpc["env.render_raw"] = self.render_raw
+        self._rpc["env.render_cameras"] = self.render_cameras
         self._rpc["env.get_camera_meta"] = self.get_camera_meta
         self._rpc["env.get_camera_transform"] = self.get_camera_transform
         self._rpc["env.get_ep_meta"] = self.get_ep_meta
@@ -297,6 +307,39 @@ class RoboCasaEnvFacade(BaseEnvFacade):
         frames = {cam: self.render_raw(cam, h, w, False) for cam in render}
         return (*result, frames)
 
+    def step_batch_flat12(self, flat_actions: Any) -> dict[str, Any]:
+        """Execute a short sequence of 12-D actions in one RPC, halting on success/done."""
+        arr = np.asarray(flat_actions, dtype=np.float64)
+        if arr.ndim == 1:
+            arr = arr.reshape(1, -1)
+        if arr.ndim != 2 or arr.shape[1] != 12:
+            raise ValueError(f"expected (K, 12) convert_action batch, got {arr.shape}")
+        if arr.shape[0] == 0:
+            return {
+                "last_obs": self._last_obs,
+                "steps_executed": 0,
+                "done": bool(self._episode_succeeded),
+                "info": {
+                    "episode_succeeded": bool(self._episode_succeeded),
+                    "physics_steps": int(self._physics_steps),
+                },
+            }
+        last_obs = self._last_obs
+        done = False
+        info: dict[str, Any] = {}
+        executed = 0
+        for idx in range(arr.shape[0]):
+            last_obs, _, done, info = self.step_flat12(arr[idx])
+            executed += 1
+            if bool(done) or bool((info or {}).get("episode_succeeded", False)):
+                break
+        return {
+            "last_obs": last_obs,
+            "steps_executed": executed,
+            "done": bool(done),
+            "info": info,
+        }
+
     def reassemble_env_action(self, unmap_result: dict[str, np.ndarray]) -> np.ndarray:
         """Reassemble an unmapped action dict into a flat robosuite action vector."""
         from robosuite.controllers.composite.composite_controller import HybridMobileBase
@@ -334,26 +377,81 @@ class RoboCasaEnvFacade(BaseEnvFacade):
                 continue
         return cam
 
+    def _ensure_mj_renderer(self, h: int, w: int) -> None:
+        """Lazily initialize a single MainThread MuJoCo C++ GLContext & MjrContext."""
+        import mujoco
+
+        m = self.env.sim.model._model
+        req_w = max(512, int(w), int(self.camera_w))
+        req_h = max(512, int(h), int(self.camera_h))
+        m.vis.global_.offwidth = max(int(m.vis.global_.offwidth), req_w)
+        m.vis.global_.offheight = max(int(m.vis.global_.offheight), req_h)
+        if self._gl_ctx is None:
+            self._gl_ctx = mujoco.GLContext(req_w, req_h)
+            self._gl_max_w, self._gl_max_h = req_w, req_h
+        self._gl_ctx.make_current()
+        if self._mj_model_ref is not m or self._mjr_ctx is None:
+            if self._mjr_ctx is not None:
+                try:
+                    self._mjr_ctx.free()
+                except Exception:
+                    pass
+            self._mjv_scene = mujoco.MjvScene(m, maxgeom=10000)
+            self._mjv_opt = mujoco.MjvOption()
+            mujoco.mjv_defaultOption(self._mjv_opt)
+            self._mjv_opt.geomgroup[0] = 0  # hide collision geoms (match robosuite visual rendering)
+            for idx in range(len(self._mjv_opt.sitegroup)):
+                self._mjv_opt.sitegroup[idx] = 0
+            self._mjr_ctx = mujoco.MjrContext(m, mujoco.mjtFontScale.mjFONTSCALE_150.value)
+            mujoco.mjr_setBuffer(mujoco.mjtFramebuffer.mjFB_OFFSCREEN.value, self._mjr_ctx)
+            self._mj_model_ref = m
+
     def render_raw(self, cam: str, h: int, w: int, depth: bool) -> Any:
         """Render robosuite-native (bottom-up) RGB and optional metric depth (meters).
 
-        Depth is linearized with ``robosuite.utils.camera_utils.get_real_depth_map``
-        which properly incorporates ``sim.model.stat.extent * vis.map.{znear,zfar}``.
+        Uses DeepMind's native C++ ``mujoco.GLContext`` + ``mjr_readPixels`` on
+        ``MainThread`` (creating at most one GLContext per process) and linearizes
+        depth with ``robosuite.utils.camera_utils.get_real_depth_map``.
         """
+        import time
+        import mujoco
         import robosuite.utils.camera_utils as CU
 
         cam = self._resolve_cam(cam)
-        out = self.env.sim.render(width=int(w), height=int(h), camera_name=cam, depth=bool(depth))
-        if depth:
-            rgb, raw_d = out
-            d = np.nan_to_num(raw_d, nan=1.0, posinf=1.0, neginf=0.0)
-            d = np.clip(d, 0.0, 1.0)
-            if d.ndim == 3:
-                metric = CU.get_real_depth_map(self.env.sim, d)[..., 0]
-            else:
-                metric = CU.get_real_depth_map(self.env.sim, d[..., None])[..., 0]
-            return np.asarray(rgb, dtype=np.uint8), np.asarray(metric, dtype=np.float32)
-        return np.asarray(out, dtype=np.uint8)
+        h, w = int(h), int(w)
+        self._ensure_mj_renderer(h, w)
+        m = self.env.sim.model._model
+        d = self.env.sim.data._data
+        cam_id = int(self.env.sim.model.camera_name2id(cam))
+        mjv_cam = mujoco.MjvCamera()
+        mjv_cam.type = mujoco.mjtCamera.mjCAMERA_FIXED.value
+        mjv_cam.fixedcamid = cam_id
+        rect = mujoco.MjrRect(0, 0, w, h)
+        rgb = np.zeros((h, w, 3), dtype=np.uint8)
+        raw_d = np.ones((h, w), dtype=np.float32) if depth else None
+        for attempt in range(6):
+            self._gl_ctx.make_current()
+            mujoco.mjv_updateScene(
+                m, d, self._mjv_opt, None, mjv_cam, mujoco.mjtCatBit.mjCAT_ALL.value, self._mjv_scene
+            )
+            mujoco.mjr_render(rect, self._mjv_scene, self._mjr_ctx)
+            mujoco.mjr_readPixels(rgb, raw_d, rect, self._mjr_ctx)
+            if int(rgb.max()) > 0:
+                break
+            time.sleep(0.03 * (attempt + 1))
+        if depth and raw_d is not None:
+            d_clamped = np.clip(np.nan_to_num(raw_d, nan=1.0, posinf=1.0, neginf=0.0), 0.0, 1.0)
+            metric = CU.get_real_depth_map(self.env.sim, d_clamped[..., None])[..., 0]
+            return rgb, np.asarray(metric, dtype=np.float32)
+        return rgb
+
+    def render_cameras(
+        self, camera_names: list[str], height: int | None = None, width: int | None = None
+    ) -> dict[str, np.ndarray]:
+        """Render multiple cameras raw (bottom-up uint8) in a single MainThread RPC."""
+        h = int(height or self.camera_h)
+        w = int(width or self.camera_w)
+        return {str(cam): self.render_raw(str(cam), h, w, False) for cam in camera_names}
 
     def get_camera_meta(
         self, camera_name: str, height: int | None = None, width: int | None = None
@@ -417,59 +515,43 @@ class RoboCasaEnvFacade(BaseEnvFacade):
 
     def close(self) -> None:
         try:
-            sim = getattr(self.env, "sim", None)
-            context = getattr(sim, "_render_context_offscreen", None)
-            if context is not None:
-                context.gl_ctx.make_current()
+            if self._gl_ctx is not None:
+                try:
+                    self._gl_ctx.make_current()
+                except Exception:
+                    pass
+            if self._mjr_ctx is not None:
+                try:
+                    self._mjr_ctx.free()
+                except Exception:
+                    pass
+                self._mjr_ctx = None
+            if self._gl_ctx is not None:
+                try:
+                    self._gl_ctx.free()
+                except Exception:
+                    pass
+                self._gl_ctx = None
             self.env.close()
         except Exception:
             pass
 
     def serve(self, *, transport: str, host: str, port: int, parent_watch: bool = False) -> None:
-        """Single render-thread dispatch so EGL context stays thread-local."""
+        """Run all MuJoCo/EGL work on MainThread while HTTP/Socket RPC runs in a background thread."""
         work_queue: queue.Queue = queue.Queue()
 
-        def render_loop() -> None:
-            released = False
-            try:
-                while True:
-                    try:
-                        item = work_queue.get(timeout=0.1)
-                    except queue.Empty:
-                        if not released:
-                            sim = getattr(self.env, "sim", None)
-                            if sim is not None and hasattr(sim, "release_render_context"):
-                                sim.release_render_context()
-                            released = True
-                        continue
-                    if item is None:
-                        break
-                    if released:
-                        try:
-                            from robosuite.utils.binding_utils import mark_egl_external_event
-
-                            mark_egl_external_event("rpc_after_idle")
-                        except Exception:
-                            pass
-                    released = False
-                    event, req = item
-                    try:
-                        req["result"] = self._dispatch(req["method"], req["args"], req["kwargs"])
-                    except Exception:
-                        req["error"] = traceback.format_exc()
-                    event.set()
-            finally:
-                self.close()
-
-        render_thread = threading.Thread(target=render_loop, name="egl-render", daemon=True)
-        render_thread.start()
+        def _trigger_shutdown() -> None:
+            self._shutdown_event.set()
+            work_queue.put(None)
 
         def dispatch(method: str, args: Any, kwargs: Any) -> Any:
             if method == "healthz":
                 return {"status": "ok"}
             if method == "shutdown":
-                self._shutdown_event.set()
+                _trigger_shutdown()
                 return {"ok": True}
+            if self._shutdown_event.is_set():
+                raise RuntimeError("env_server is shutting down")
             event = threading.Event()
             req = {"method": method, "args": args, "kwargs": kwargs, "result": None, "error": None}
             work_queue.put((event, req))
@@ -487,15 +569,37 @@ class RoboCasaEnvFacade(BaseEnvFacade):
         logger.info("RPC server listening on %s", url)
 
         if parent_watch:
-            watch_parent_death(self._shutdown_event.set)
+            watch_parent_death(_trigger_shutdown)
 
+        server_thread = threading.Thread(target=server.serve_forever, name="rpc-server", daemon=True)
+        server_thread.start()
         try:
-            threading.Thread(target=server.serve_forever, daemon=True).start()
-            self._shutdown_event.wait()
+            while not self._shutdown_event.is_set():
+                try:
+                    item = work_queue.get(timeout=0.5)
+                except queue.Empty:
+                    continue
+                if item is None:
+                    break
+                event, req = item
+                try:
+                    req["result"] = self._dispatch(req["method"], req["args"], req["kwargs"])
+                except Exception:
+                    req["error"] = traceback.format_exc()
+                event.set()
         finally:
-            work_queue.put(None)
-            render_thread.join(timeout=15)
+            self._shutdown_event.set()
             server.shutdown()
+            while True:
+                try:
+                    pending = work_queue.get_nowait()
+                except queue.Empty:
+                    break
+                if pending is not None:
+                    p_evt, p_req = pending
+                    p_req["error"] = "env_server shutting down"
+                    p_evt.set()
+            self.close()
             server.server_close()
 
 
@@ -510,6 +614,10 @@ def main() -> None:
     p.add_argument("--split", default="target")
     p.add_argument("--seed", type=int, default=42)
     args = p.parse_args()
+
+    nv_egl_json = "/usr/share/glvnd/egl_vendor.d/10_nvidia.json"
+    if not os.environ.get("__EGL_VENDOR_LIBRARY_FILENAMES") and os.path.isfile(nv_egl_json):
+        os.environ["__EGL_VENDOR_LIBRARY_FILENAMES"] = nv_egl_json
 
     if args.cuda_device is not None:
         os.environ.pop("CUDA_VISIBLE_DEVICES", None)

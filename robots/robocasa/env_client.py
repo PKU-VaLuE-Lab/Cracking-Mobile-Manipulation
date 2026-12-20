@@ -99,6 +99,20 @@ class RoboCasaEnvClient(BaseEnvClient):
         }
         return (*step_tuple, flipped)
 
+    def step_batch_flat12(self, flat_actions: Any) -> dict[str, Any]:
+        """Step a short (K, 12) batch of convert_action vectors in one RPC."""
+        arr = np.ascontiguousarray(np.asarray(flat_actions, dtype=np.float64))
+        res = dict(
+            self._client.call(
+                "env.step_batch_flat12",
+                args=(arr,),
+                timeout_s=max(self._TIMEOUT_S["env.step"], 120.0),
+            )
+        )
+        if res.get("last_obs") is not None:
+            self.last_obs = res["last_obs"]
+        return res
+
     # ---- offline benchmark scoring only (never exposed to online VLM tools) ----
     def check_success(self) -> bool:
         return bool(
@@ -186,6 +200,26 @@ class RoboCasaEnvClient(BaseEnvClient):
             )
         rgb = self.render_raw(cam, h, w, False)
         return np.ascontiguousarray(np.asarray(rgb, dtype=np.uint8)[::-1])
+
+    def render_cameras(
+        self,
+        camera_names: list[str],
+        height: int | None = None,
+        width: int | None = None,
+    ) -> dict[str, np.ndarray]:
+        """Render multiple cameras (top-down uint8) in one RPC round-trip."""
+        h = int(height or self.camera_h)
+        w = int(width or self.camera_w)
+        resolved = [self._resolve_cam(c) for c in camera_names]
+        raw_map = self._client.call(
+            "env.render_cameras",
+            kwargs={"camera_names": resolved, "height": h, "width": w},
+            timeout_s=self._TIMEOUT_S["env.render_raw"],
+        )
+        return {
+            name: np.ascontiguousarray(np.asarray(raw_map[self._resolve_cam(name)], dtype=np.uint8)[::-1])
+            for name in camera_names
+        }
 
     def get_camera_meta(
         self,

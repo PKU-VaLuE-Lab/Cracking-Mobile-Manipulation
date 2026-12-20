@@ -81,9 +81,14 @@ class StarVLASkill:
 
     def _render_vla_cams(self) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
         r = VLA_RENDER_RES
-        v_left = self.env.render_camera("robot0_agentview_left", height=r, width=r)
-        v_right = self.env.render_camera("robot0_agentview_right", height=r, width=r)
-        v_wrist = self.env.render_camera("robot0_eye_in_hand", height=r, width=r)
+        cams = ["robot0_agentview_left", "robot0_agentview_right", "robot0_eye_in_hand"]
+        if hasattr(self.env, "render_cameras"):
+            imgs = self.env.render_cameras(cams, height=r, width=r)
+            v_left, v_right, v_wrist = imgs[cams[0]], imgs[cams[1]], imgs[cams[2]]
+        else:
+            v_left = self.env.render_camera(cams[0], height=r, width=r)
+            v_right = self.env.render_camera(cams[1], height=r, width=r)
+            v_wrist = self.env.render_camera(cams[2], height=r, width=r)
         return (
             np.ascontiguousarray(v_left, dtype=np.uint8),
             np.ascontiguousarray(v_right, dtype=np.uint8),
@@ -132,38 +137,83 @@ class StarVLASkill:
             chunks_run += 1
 
             step_count = min(stride, actions.shape[0], total_budget - applied)
-            for idx in range(step_count):
-                if self._check_cancelled is not None:
-                    self._check_cancelled()
-                act = np.asarray(actions[idx], dtype=np.float64).reshape(12)
-                last_gripper_cmd = 1.0 if float(act[6]) >= 0.5 else -1.0
-                _, _, done, info = self.env.step_flat12(act)
-                applied += 1
+            if step_count <= 0:
+                break
+            if not recording and hasattr(self.env, "step_batch_flat12"):
+                chunk_slice = np.asarray(actions[:step_count], dtype=np.float64).reshape(-1, 12)
+                offset = 0
+                while offset < step_count and not episode_completed:
+                    if self._check_cancelled is not None:
+                        self._check_cancelled()
+                    if on_snapshot is not None and SNAPSHOT_INTERVAL_STEPS > 0:
+                        next_snap = ((applied // SNAPSHOT_INTERVAL_STEPS) + 1) * SNAPSHOT_INTERVAL_STEPS
+                        sub_len = min(step_count - offset, max(1, next_snap - applied))
+                    else:
+                        sub_len = step_count - offset
+                    sub_batch = chunk_slice[offset : offset + sub_len]
+                    res = self.env.step_batch_flat12(sub_batch)
+                    n_exec = int(res.get("steps_executed", 0))
+                    if n_exec <= 0:
+                        break
+                    last_gripper_cmd = 1.0 if float(sub_batch[n_exec - 1, 6]) >= 0.5 else -1.0
+                    applied += n_exec
+                    offset += n_exec
+                    info = res.get("info") or {}
+                    if bool(res.get("done", False)) or bool(info.get("episode_succeeded", False)):
+                        episode_completed = True
+                        break
+                    if (
+                        on_snapshot is not None
+                        and SNAPSHOT_INTERVAL_STEPS > 0
+                        and applied < total_budget
+                        and (applied % SNAPSHOT_INTERVAL_STEPS == 0)
+                    ):
+                        sl, sr, sw = self._render_vla_cams()
+                        on_snapshot(
+                            {
+                                "agentview_left": sl,
+                                "agentview_right": sr,
+                                "eye_in_hand": sw,
+                                "physics_step_delta": applied,
+                                "instruction": instruction,
+                                "base_pos": [round(float(x), 3) for x in self.env.current_raw_obs["robot0_base_pos"]],
+                                "gripper_opening_m": round(float(np.abs(self.env.gripper_qpos).sum()), 4),
+                            }
+                        )
+            else:
+                for idx in range(step_count):
+                    if self._check_cancelled is not None:
+                        self._check_cancelled()
+                    act = np.asarray(actions[idx], dtype=np.float64).reshape(12)
+                    last_gripper_cmd = 1.0 if float(act[6]) >= 0.5 else -1.0
+                    _, _, done, info = self.env.step_flat12(act)
+                    applied += 1
 
-                if recording and record_frame is not None and (applied % 4 == 0):
-                    record_frame(None)
+                    if recording and record_frame is not None and (applied % 4 == 0):
+                        record_frame(None)
 
-                if bool(done) or bool((info or {}).get("episode_succeeded", False)):
-                    episode_completed = True
-                    break
+                    if bool(done) or bool((info or {}).get("episode_succeeded", False)):
+                        episode_completed = True
+                        break
 
-                if (
-                    on_snapshot is not None
-                    and applied < total_budget
-                    and (applied % SNAPSHOT_INTERVAL_STEPS == 0)
-                ):
-                    sl, sr, sw = self._render_vla_cams()
-                    on_snapshot(
-                        {
-                            "agentview_left": sl,
-                            "agentview_right": sr,
-                            "eye_in_hand": sw,
-                            "physics_step_delta": applied,
-                            "instruction": instruction,
-                            "base_pos": [round(float(x), 3) for x in self.env.current_raw_obs["robot0_base_pos"]],
-                            "gripper_opening_m": round(float(np.abs(self.env.gripper_qpos).sum()), 4),
-                        }
-                    )
+                    if (
+                        on_snapshot is not None
+                        and SNAPSHOT_INTERVAL_STEPS > 0
+                        and applied < total_budget
+                        and (applied % SNAPSHOT_INTERVAL_STEPS == 0)
+                    ):
+                        sl, sr, sw = self._render_vla_cams()
+                        on_snapshot(
+                            {
+                                "agentview_left": sl,
+                                "agentview_right": sr,
+                                "eye_in_hand": sw,
+                                "physics_step_delta": applied,
+                                "instruction": instruction,
+                                "base_pos": [round(float(x), 3) for x in self.env.current_raw_obs["robot0_base_pos"]],
+                                "gripper_opening_m": round(float(np.abs(self.env.gripper_qpos).sum()), 4),
+                            }
+                        )
 
             if episode_completed:
                 break

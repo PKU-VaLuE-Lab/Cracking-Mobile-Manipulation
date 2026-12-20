@@ -18,7 +18,7 @@ from rpent.envs.prompt_bundle import PromptBundle
 from rpent.envs.runtime import try_spawn_server, try_wait_server
 from rpent.utils.config import get_repo_root
 from rpent.utils.daemon import ProcessDaemon, pick_free_port
-from rpent.utils.http_rpc import HttpRpcClient
+from rpent.utils.http_rpc import HttpRpcClient, _NO_PROXY_OPENER
 from rpent.utils.rpc import RpcClient, parse_endpoint
 from rpent.utils.socket_rpc import SocketRpcClient
 
@@ -168,15 +168,24 @@ def _spawn_env_server(
         env_gpu = getattr(args, "env_cuda_device", None)
         if env_gpu is not None:
             cmd.extend(["--cuda-device", str(env_gpu)])
+        env_vars = {
+            "MUJOCO_GL": "egl",
+            "PYOPENGL_PLATFORM": "egl",
+            "OPENCV_OPENCL_RUNTIME": "disabled",
+            "OMP_NUM_THREADS": "1",
+            "OPENBLAS_NUM_THREADS": "1",
+            "MKL_NUM_THREADS": "1",
+            "NO_PROXY": "127.0.0.1,localhost",
+            "no_proxy": "127.0.0.1,localhost",
+            "PYTHONPATH": pythonpath,
+        }
+        nv_egl_json = Path("/usr/share/glvnd/egl_vendor.d/10_nvidia.json")
+        if not os.environ.get("__EGL_VENDOR_LIBRARY_FILENAMES") and nv_egl_json.is_file():
+            env_vars["__EGL_VENDOR_LIBRARY_FILENAMES"] = str(nv_egl_json)
         daemon = ProcessDaemon(
             name="env_server",
             cmd=cmd,
-            env=_subprocess_env(
-                MUJOCO_GL="egl",
-                PYOPENGL_PLATFORM="egl",
-                OPENCV_OPENCL_RUNTIME="disabled",
-                PYTHONPATH=pythonpath,
-            ),
+            env=_subprocess_env(**env_vars),
             log_path=str(Path(output_dir) / "env_server.log"),
         )
         daemon.start()
@@ -198,7 +207,7 @@ class _HttpHealthzProbe:
     def call(self, method: str, args: Any = (), kwargs: Any = None, timeout_s: float = 30.0) -> dict[str, Any]:
         if method != "healthz":
             raise RuntimeError(f"Unsupported probe method: {method!r}")
-        with urllib.request.urlopen(
+        with _NO_PROXY_OPENER.open(
             f"http://{self.host}:{self.port}/healthz", timeout=timeout_s
         ) as resp:
             if resp.status != 200:
